@@ -7,9 +7,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -24,19 +25,65 @@ const ADDRESS_V6: u8 = 6;
 const HEADER_LEN_V4: usize = 1 + 4 + 2;
 const HEADER_LEN_V6: usize = 1 + 16 + 2;
 
+/// What a real connection has shown so far.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+    /// Only ordinary traffic: can carry neighbours of either kind.
+    Mixed,
+    /// Many small, short streams: one fat stream would ruin its latencies.
+    Fast,
+    /// A fat stream has passed: its congestion window is already busy.
+    Bulk,
+}
+
 /// How many real connections to keep and how many virtual ones each may carry.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     pub connections: usize,
     pub streams: usize,
+    pub bulk_threshold: u64,
+    pub max_connections: usize,
+    pub fast_bytes: u64,
+    pub fast_after_ms: u64,
+    pub fast_mark: usize,
 }
 
 impl Plan {
     /// `None` when the pool is disabled and every forwarded connection dials its own.
-    pub fn new(connections: usize, streams: usize) -> Option<Self> {
+    pub fn new(
+        connections: usize,
+        streams: usize,
+        bulk_threshold: u64,
+        max_connections: usize,
+    ) -> Option<Self> {
+        Self::with_profiles(
+            connections,
+            streams,
+            bulk_threshold,
+            max_connections,
+            64 * 1024,
+            1_000,
+            8,
+        )
+    }
+
+    pub fn with_profiles(
+        connections: usize,
+        streams: usize,
+        bulk_threshold: u64,
+        max_connections: usize,
+        fast_bytes: u64,
+        fast_after_ms: u64,
+        fast_mark: usize,
+    ) -> Option<Self> {
         (connections > 0).then(|| Self {
             connections,
             streams: streams.max(1),
+            bulk_threshold,
+            max_connections: max_connections.max(connections).max(1),
+            fast_bytes,
+            fast_after_ms,
+            fast_mark: fast_mark.max(1),
         })
     }
 }
@@ -44,13 +91,23 @@ impl Plan {
 struct Member {
     connection: QuicConnection,
     active: AtomicUsize,
+    carried: AtomicU64,
+    bulk: AtomicBool,
+    fast: AtomicUsize,
+    bulk_threshold: u64,
+    plan: Plan,
 }
 
 impl Member {
-    fn new(connection: QuicConnection) -> Arc<Self> {
+    fn new(connection: QuicConnection, plan: Plan) -> Arc<Self> {
         Arc::new(Self {
             connection,
             active: AtomicUsize::new(0),
+            carried: AtomicU64::new(0),
+            bulk: AtomicBool::new(false),
+            fast: AtomicUsize::new(0),
+            bulk_threshold: plan.bulk_threshold,
+            plan,
         })
     }
 
@@ -62,19 +119,73 @@ impl Member {
         self.load() < streams
     }
 
+    fn profile(&self) -> Profile {
+        if self.bulk.load(Ordering::Relaxed) {
+            return Profile::Bulk;
+        }
+        if self.fast.load(Ordering::Relaxed) >= self.plan.fast_mark {
+            return Profile::Fast;
+        }
+        Profile::Mixed
+    }
+
+    /// A virtual connection ended: remember whether it was a fat one or a short
+    /// quiet request, so the next stream lands on a suitable connection.
+    fn finish_stream(&self, streamed: u64, elapsed: Duration) {
+        tracing::debug!(
+            "stream finished: {streamed} bytes in {elapsed:?}, profile {:?}",
+            self.profile()
+        );
+        self.carried.fetch_max(streamed, Ordering::Relaxed);
+        if self.bulk_threshold > 0 && streamed >= self.bulk_threshold {
+            if !self.bulk.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "connection carried a {streamed} byte stream, reserved for bulk traffic"
+                );
+            }
+            return;
+        }
+        if streamed <= self.plan.fast_bytes
+            && elapsed <= Duration::from_millis(self.plan.fast_after_ms)
+        {
+            let marked = self.fast.fetch_add(1, Ordering::Relaxed) + 1;
+            if marked == self.plan.fast_mark {
+                tracing::info!(
+                    "connection served {marked} short streams, kept for request traffic"
+                );
+            }
+        }
+    }
+
     async fn open(self: &Arc<Self>) -> Result<(SendStream, RecvStream, Lease)> {
         let (send, recv) = self.connection.open_bi().await?;
         self.active.fetch_add(1, Ordering::Relaxed);
-        Ok((send, recv, Lease(self.clone())))
+        Ok((send, recv, Lease::new(self.clone())))
     }
 }
 
-/// Keeps a virtual connection counted for as long as it lives.
-pub struct Lease(Arc<Member>);
+struct Held {
+    member: Arc<Member>,
+}
 
-impl Drop for Lease {
+impl Drop for Held {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        self.member.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Keeps a virtual connection counted for as long as it lives, and records how
+/// much it has carried through its member.
+#[derive(Clone)]
+pub struct Lease(Arc<Held>);
+
+impl Lease {
+    fn new(member: Arc<Member>) -> Self {
+        Self(Arc::new(Held { member }))
+    }
+
+    pub fn finish_stream(&self, streamed: u64, elapsed: Duration) {
+        self.0.member.finish_stream(streamed, elapsed);
     }
 }
 
@@ -83,8 +194,7 @@ pub struct Streams {
     endpoint: Endpoint,
     addr: NodeAddr,
     alpn: Vec<u8>,
-    starting: usize,
-    limit: usize,
+    plan: Plan,
     members: Mutex<Vec<Arc<Member>>>,
     growing: Mutex<()>,
 }
@@ -95,8 +205,7 @@ impl Streams {
             endpoint: endpoint.clone(),
             addr,
             alpn,
-            starting: plan.connections,
-            limit: plan.streams,
+            plan,
             members: Mutex::new(Vec::with_capacity(plan.connections)),
             growing: Mutex::new(()),
         };
@@ -107,10 +216,11 @@ impl Streams {
             }
         }
         tracing::info!(
-            "{} of {} multiplexed connections warm, {} streams each",
+            "{} of {} multiplexed connections warm, {} streams each, bulk from {} bytes",
             pool.members.lock().await.len(),
             plan.connections,
-            plan.streams
+            plan.streams,
+            plan.bulk_threshold
         );
         pool
     }
@@ -131,32 +241,76 @@ impl Streams {
             if self.choose().await.is_some() {
                 continue;
             }
-            let busy = self.members.lock().await.len();
-            tracing::info!(
-                "{} connections carry {} streams each (pool started at {}), spawning another",
-                busy,
-                self.limit,
-                self.starting
-            );
-            let member = self.dial().await?;
+            let size = self.members.lock().await.len();
+            if size < self.plan.max_connections {
+                tracing::info!(
+                    "no free connection among {size} of {} streams (pool started at {}), spawning another",
+                    self.plan.streams,
+                    self.plan.connections
+                );
+                let member = self.dial().await?;
+                drop(growing);
+                return member.open().await;
+            }
             drop(growing);
+            tracing::warn!(
+                "all {} connections are busy, opening on the least loaded one",
+                size
+            );
+            let member = self
+                .least_loaded()
+                .await
+                .context("pool lost every connection")?;
             return member.open().await;
         }
     }
 
     async fn dial(&self) -> Result<Arc<Member>> {
         let connection = self.endpoint.connect(self.addr.clone(), &self.alpn).await?;
-        let member = Member::new(connection);
+        let member = Member::new(connection, self.plan);
         self.members.lock().await.push(member.clone());
         Ok(member)
     }
 
+    /// Ordinary traffic first; then whatever class the pool has less of, so
+    /// quiet requests and downloads do not crowd out each other.
     async fn choose(&self) -> Option<Arc<Member>> {
+        let members = self.members.lock().await;
+        let has_room = |profile: Profile| -> Option<Arc<Member>> {
+            members
+                .iter()
+                .filter(|member| member.profile() == profile && member.has_room(self.plan.streams))
+                .min_by_key(|member| member.load())
+                .cloned()
+        };
+        if let Some(member) = has_room(Profile::Mixed) {
+            return Some(member);
+        }
+        let fast = members
+            .iter()
+            .filter(|member| member.profile() == Profile::Fast)
+            .count();
+        let bulk = members
+            .iter()
+            .filter(|member| member.profile() == Profile::Bulk)
+            .count();
+        let preferred = if fast > bulk {
+            Profile::Bulk
+        } else if bulk > fast {
+            Profile::Fast
+        } else {
+            Profile::Mixed
+        };
+        has_room(preferred)
+            .or_else(|| has_room(Profile::Fast))
+            .or_else(|| has_room(Profile::Bulk))
+    }
+
+    async fn least_loaded(&self) -> Option<Arc<Member>> {
         self.members
             .lock()
             .await
             .iter()
-            .filter(|member| member.has_room(self.limit))
             .min_by_key(|member| member.load())
             .cloned()
     }
@@ -196,10 +350,7 @@ impl Server {
 
     /// The single virtual connection of a one-shot tunnel (stdio, unix).
     pub async fn accept_one(endpoint: &Endpoint) -> Result<(SendStream, RecvStream)> {
-        let incoming = endpoint
-            .accept()
-            .await
-            .context("no incoming connection")?;
+        let incoming = endpoint.accept().await.context("no incoming connection")?;
         let connection = incoming.await.context("error accepting connection")?;
         let stream = connection
             .accept_bi()
@@ -263,8 +414,8 @@ impl DatagramFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let (peer, header) = match bytes.first()? {
-            &ADDRESS_V4 => {
+        let (peer, header) = match *bytes.first()? {
+            ADDRESS_V4 => {
                 let octets: [u8; 4] = bytes.get(1..5)?.try_into().ok()?;
                 let port = u16::from_be_bytes(bytes.get(5..7)?.try_into().ok()?);
                 (
@@ -272,7 +423,7 @@ impl DatagramFrame {
                     HEADER_LEN_V4,
                 )
             }
-            &ADDRESS_V6 => {
+            ADDRESS_V6 => {
                 let octets: [u8; 16] = bytes.get(1..17)?.try_into().ok()?;
                 let port = u16::from_be_bytes(bytes.get(17..19)?.try_into().ok()?);
                 (
@@ -369,7 +520,9 @@ impl Datagrams {
             peer,
             payload: payload.to_vec(),
         };
-        self.connection.send_datagram(frame.encode_to_vec().into()).is_ok()
+        self.connection
+            .send_datagram(frame.encode_to_vec().into())
+            .is_ok()
     }
 
     pub async fn recv(&self) -> Result<DatagramFrame> {
@@ -388,6 +541,16 @@ impl Datagrams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_clamps_max_connections() {
+        let plan = Plan::new(4, 50, 1024, 2).expect("pool enabled");
+        assert_eq!(plan.max_connections, 4);
+        let plan = Plan::new(2, 0, 1024, 9).expect("pool enabled");
+        assert_eq!(plan.max_connections, 9);
+        assert_eq!(plan.streams, 1);
+        assert!(Plan::new(0, 50, 1024, 9).is_none());
+    }
 
     #[test]
     fn datagram_frame_roundtrips_v4() {
@@ -431,7 +594,13 @@ mod tests {
             peer,
             payload: Vec::new(),
         };
-        assert_eq!(DatagramFrame::header_len(&v4), empty(v4).encode_to_vec().len());
-        assert_eq!(DatagramFrame::header_len(&v6), empty(v6).encode_to_vec().len());
+        assert_eq!(
+            DatagramFrame::header_len(&v4),
+            empty(v4).encode_to_vec().len()
+        );
+        assert_eq!(
+            DatagramFrame::header_len(&v6),
+            empty(v6).encode_to_vec().len()
+        );
     }
 }

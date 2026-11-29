@@ -15,7 +15,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use dumbpipe::{
-    link::{Datagrams, Plan, Server, Streams},
+    link::{Datagrams, Lease, Plan, Server, Streams},
     NodeTicket,
 };
 use iroh::{
@@ -39,6 +39,11 @@ const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: u64 = 120;
 const DEFAULT_MUX_CONNECTIONS: usize = 4;
 const DEFAULT_MUX_STREAMS: usize = 50;
+const DEFAULT_MUX_MAX: usize = 8;
+const DEFAULT_BULK_THRESHOLD: u64 = 4 * 1024 * 1024;
+const DEFAULT_FAST_BYTES: u64 = 64 * 1024;
+const DEFAULT_FAST_MS: u64 = 1_000;
+const DEFAULT_FAST_MARK: usize = 8;
 const DEFAULT_UDP_PEER_TTL: u64 = 60;
 
 /// Name of the file, in the directory where the program is run, used to
@@ -338,11 +343,43 @@ pub struct MuxArgs {
     /// the same time before another real connection is spawned.
     #[clap(long = "mux-streams", default_value_t = DEFAULT_MUX_STREAMS, value_name = "STREAMS")]
     pub streams: usize,
+
+    /// Bytes one virtual connection may carry before its real connection is
+    /// reserved for bulk traffic: downloads keep their own congestion windows and
+    /// quiet streams are opened on the remaining connections. 0 disables it.
+    #[clap(long = "bulk-threshold", default_value_t = DEFAULT_BULK_THRESHOLD, value_name = "BYTES")]
+    pub bulk_threshold: u64,
+
+    /// Upper bound on real connections the pool may grow to.
+    #[clap(long = "mux-max", default_value_t = DEFAULT_MUX_MAX, value_name = "CONNS")]
+    pub max_connections: usize,
+
+    /// A stream no larger than this and no longer than `--fast-ms` counts as a
+    /// quiet request, and its connection is kept for request traffic.
+    #[clap(long = "fast-bytes", default_value_t = DEFAULT_FAST_BYTES, value_name = "BYTES")]
+    pub fast_bytes: u64,
+
+    /// How long a quiet request may take to still count as one.
+    #[clap(long = "fast-ms", default_value_t = DEFAULT_FAST_MS, value_name = "MS")]
+    pub fast_after_ms: u64,
+
+    /// How many quiet requests a connection must serve before it is kept for
+    /// request traffic.
+    #[clap(long = "fast-mark", default_value_t = DEFAULT_FAST_MARK, value_name = "STREAMS")]
+    pub fast_mark: usize,
 }
 
 impl MuxArgs {
     fn plan(&self) -> Option<Plan> {
-        Plan::new(self.connections, self.streams)
+        Plan::with_profiles(
+            self.connections,
+            self.streams,
+            self.bulk_threshold,
+            self.max_connections,
+            self.fast_bytes,
+            self.fast_after_ms,
+            self.fast_mark,
+        )
     }
 }
 
@@ -464,11 +501,11 @@ async fn watch_idle(watch: Arc<IdleWatch>, idle: Duration, token: CancellationTo
     }
 }
 
-async fn copy_watched<R, W, F>(from: &mut R, to: &mut W, on_activity: &F) -> io::Result<u64>
+async fn copy_watched<R, W, F>(from: &mut R, to: &mut W, on_traffic: &F) -> io::Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
-    F: Fn(),
+    F: Fn(u64),
 {
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut copied = 0u64;
@@ -477,10 +514,9 @@ where
         if read == 0 {
             return Ok(copied);
         }
-        on_activity();
-        to.write_all(&buf[..read]).await?;
-        on_activity();
         copied += read as u64;
+        on_traffic(read as u64);
+        to.write_all(&buf[..read]).await?;
     }
 }
 
@@ -488,11 +524,11 @@ async fn copy_to_noq(
     mut from: impl AsyncRead + Unpin,
     mut send: SendStream,
     token: CancellationToken,
-    on_activity: impl Fn() + Send + 'static,
+    on_traffic: impl Fn(u64) + Send + 'static,
 ) -> io::Result<u64> {
     tracing::trace!("copying to noq");
     tokio::select! {
-        res = copy_watched(&mut from, &mut send, &on_activity) => {
+        res = copy_watched(&mut from, &mut send, &on_traffic) => {
             let size = res?;
             send.finish()?;
             // Wait for the remote to acknowledge it has received all of the data.
@@ -519,10 +555,10 @@ async fn copy_from_noq(
     mut recv: RecvStream,
     mut to: impl AsyncWrite + Unpin,
     token: CancellationToken,
-    on_activity: impl Fn() + Send + 'static,
+    on_traffic: impl Fn(u64) + Send + 'static,
 ) -> io::Result<u64> {
     tokio::select! {
-        res = copy_watched(&mut recv, &mut to, &on_activity) => {
+        res = copy_watched(&mut recv, &mut to, &on_traffic) => {
             Ok(res?)
         },
         _ = token.cancelled() => {
@@ -532,11 +568,15 @@ async fn copy_from_noq(
     }
 }
 
-fn activity_hook(watch: Option<Arc<IdleWatch>>) -> impl Fn() + Send + 'static {
-    move || {
+fn traffic_hook(
+    watch: Option<Arc<IdleWatch>>,
+    streamed: Arc<AtomicU64>,
+) -> impl Fn(u64) + Send + 'static {
+    move |bytes| {
         if let Some(watch) = &watch {
             watch.touch();
         }
+        streamed.fetch_add(bytes, Ordering::Relaxed);
     }
 }
 
@@ -731,6 +771,7 @@ struct Connection<LR, LW> {
     endpoint_recv: RecvStream,
     endpoint_send: SendStream,
     idle: Option<Duration>,
+    lease: Option<Lease>,
     token: CancellationToken,
     watch: Option<Arc<IdleWatch>>,
 }
@@ -746,6 +787,7 @@ where
         endpoint_recv: RecvStream,
         endpoint_send: SendStream,
         idle: Option<Duration>,
+        lease: Option<Lease>,
     ) -> Self {
         Self {
             local_read,
@@ -753,6 +795,7 @@ where
             endpoint_recv,
             endpoint_send,
             idle,
+            lease,
             token: CancellationToken::new(),
             watch: idle.map(|_| Arc::new(IdleWatch::new())),
         }
@@ -765,30 +808,33 @@ where
             endpoint_recv,
             endpoint_send,
             idle,
+            lease,
             token,
             watch,
         } = self;
+        let streamed = Arc::new(AtomicU64::new(0));
+        let started = Instant::now();
         let mut to_endpoint = tokio::spawn({
-            let (token, watch) = (token.clone(), watch.clone());
+            let (token, watch, streamed) = (token.clone(), watch.clone(), streamed.clone());
             async move {
                 copy_to_noq(
                     local_read,
                     endpoint_send,
                     token.clone(),
-                    activity_hook(watch),
+                    traffic_hook(watch, streamed),
                 )
                 .await
                 .map_err(cancel_token(token))
             }
         });
         let mut from_endpoint = tokio::spawn({
-            let (token, watch) = (token.clone(), watch.clone());
+            let (token, watch, streamed) = (token.clone(), watch.clone(), streamed.clone());
             async move {
                 copy_from_noq(
                     endpoint_recv,
                     local_write,
                     token.clone(),
-                    activity_hook(watch),
+                    traffic_hook(watch, streamed),
                 )
                 .await
                 .map_err(cancel_token(token))
@@ -843,6 +889,9 @@ where
         from_endpoint.abort();
         if let Some(watchdog) = watchdog.take() {
             watchdog.abort();
+        }
+        if let Some(lease) = lease.as_ref() {
+            lease.finish_stream(streamed.load(Ordering::Relaxed), started.elapsed());
         }
         result
     }
@@ -905,12 +954,12 @@ dumbpipe connect {short}"
     }
     if args.recv_only {
         tracing::info!("forwarding stdout to the peer (ignoring stdin)");
-        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle)
+        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle, None)
             .forward()
             .await?;
     } else {
         tracing::info!("forwarding stdin/stdout to the peer");
-        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle)
+        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle, None)
             .forward()
             .await?;
     }
@@ -950,12 +999,12 @@ async fn connect_stdio(args: ConnectArgs) -> Result<()> {
             "forwarding stdout to {} (ignoring stdin)",
             remote_endpoint_id
         );
-        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle)
+        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle, None)
             .forward()
             .await?;
     } else {
         tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
-        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle)
+        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle, None)
             .forward()
             .await?;
     }
@@ -1025,10 +1074,9 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
                     .connect(addr, alpn)
                     .await
                     .with_context(|| format!("error connecting to {remote_endpoint_id}"))?;
-                let (send, recv) = connection
-                    .open_bi()
-                    .await
-                    .with_context(|| format!("error opening bidi stream to {remote_endpoint_id}"))?;
+                let (send, recv) = connection.open_bi().await.with_context(|| {
+                    format!("error opening bidi stream to {remote_endpoint_id}")
+                })?;
                 (send, recv, None)
             }
         };
@@ -1042,10 +1090,16 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
                 .await
                 .context("failed to write handshake")?;
         }
-        Connection::new(tcp_recv, tcp_send, endpoint_recv, endpoint_send, idle)
-            .forward()
-            .await?;
-        drop(lease);
+        Connection::new(
+            tcp_recv,
+            tcp_send,
+            endpoint_recv,
+            endpoint_send,
+            idle,
+            lease,
+        )
+        .forward()
+        .await?;
         Ok(())
     }
     let addr = dial_addr(&args.ticket, args.common.no_direct);
@@ -1072,7 +1126,8 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
                 let streams = streams.clone();
                 tokio::spawn(async move {
                     if let Err(cause) =
-                        handle_tcp_accept(next, addr, endpoint, streams, handshake, &alpn, idle).await
+                        handle_tcp_accept(next, addr, endpoint, streams, handshake, &alpn, idle)
+                            .await
                     {
                         // log error at warn level
                         //
@@ -1164,7 +1219,9 @@ async fn forward_endpoint_stream(
         .await
         .with_context(|| format!("error connecting to {addrs:?}"))?;
     let (read, write) = connection.into_split();
-    Connection::new(read, write, r, s, idle).forward().await?;
+    Connection::new(read, write, r, s, idle, None)
+        .forward()
+        .await?;
     Ok(())
 }
 
@@ -1260,7 +1317,9 @@ async fn forward_unix_stream(
         .await
         .with_context(|| format!("error connecting to {socket_path:?}"))?;
     let (read, write) = connection.into_split();
-    Connection::new(read, write, r, s, idle).forward().await?;
+    Connection::new(read, write, r, s, idle, None)
+        .forward()
+        .await?;
     Ok(())
 }
 
@@ -1332,10 +1391,8 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
         let (unix_recv, unix_send) = unix_stream.into_split();
         tracing::trace!("got unix connection from {:?}", unix_addr);
 
-        let (mut endpoint_send, endpoint_recv, lease) = streams
-            .open()
-            .await
-            .context("error opening bidi stream")?;
+        let (mut endpoint_send, endpoint_recv, lease) =
+            streams.open().await.context("error opening bidi stream")?;
 
         // send the handshake unless we are using a custom alpn
         // when using a custom alpn, everything is up to the user
@@ -1346,10 +1403,16 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
                 .context("failed to write handshake")?;
         }
 
-        Connection::new(unix_recv, unix_send, endpoint_recv, endpoint_send, idle)
-            .forward()
-            .await?;
-        drop(lease);
+        Connection::new(
+            unix_recv,
+            unix_send,
+            endpoint_recv,
+            endpoint_send,
+            idle,
+            Some(lease),
+        )
+        .forward()
+        .await?;
         Ok(())
     }
 
@@ -1503,16 +1566,30 @@ async fn serve_datagram_peers(
                     .connect(backend.as_slice())
                     .await
                     .context("udp connect")?;
-                tracing::info!("new datagram peer {} on {:?}", frame.peer, socket.local_addr());
+                tracing::info!(
+                    "new datagram peer {} on {:?}",
+                    frame.peer,
+                    socket.local_addr()
+                );
                 peers.lock().await.insert(frame.peer, socket.clone());
-                spawn_datagram_replies(link.clone(), frame.peer, socket.clone(), peers.clone(), ttl);
+                spawn_datagram_replies(
+                    link.clone(),
+                    frame.peer,
+                    socket.clone(),
+                    peers.clone(),
+                    ttl,
+                );
                 socket
             }
         };
         if let Err(cause) = socket.send(&frame.payload).await {
             tracing::debug!("error sending to backend for {}: {cause}", frame.peer);
         } else {
-            tracing::debug!("forwarded {} bytes to backend for {}", frame.payload.len(), frame.peer);
+            tracing::debug!(
+                "forwarded {} bytes to backend for {}",
+                frame.payload.len(),
+                frame.peer
+            );
         }
     }
 }
@@ -1631,15 +1708,19 @@ mod tests {
             writer.write_all(b"hello").await.unwrap();
         });
         let hits = Arc::new(AtomicUsize::new(0));
+        let bytes = Arc::new(AtomicUsize::new(0));
         let counter = hits.clone();
-        let hook = move || {
+        let seen = bytes.clone();
+        let hook = move |read: u64| {
             counter.fetch_add(1, Ordering::Relaxed);
+            seen.fetch_add(read as usize, Ordering::Relaxed);
         };
         let mut sink = tokio::io::sink();
         let copied = copy_watched(&mut reader, &mut sink, &hook).await.unwrap();
         producer.await.unwrap();
         assert_eq!(copied, 5);
-        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(bytes.load(Ordering::Relaxed), 5);
     }
 
     #[tokio::test]

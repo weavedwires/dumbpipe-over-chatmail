@@ -962,9 +962,8 @@ fn echo_tcp_backend() -> String {
             let Ok(mut stream) = stream else { continue };
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
-                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {
-                    let read = buf.to_vec();
-                    if stream.write_all(&read).is_err() {
+                while let Ok(n) = stream.read(&mut buf) {
+                    if n == 0 || stream.write_all(&buf[..n]).is_err() {
                         break;
                     }
                 }
@@ -992,7 +991,10 @@ fn read_ticket(mut reader: impl Read) -> String {
 fn read_udp_address(mut reader: impl Read) -> String {
     loop {
         let line = read_ascii_lines(1, &mut reader).expect("read udp header");
-        assert!(!line.is_empty(), "tunnel closed before announcing a udp address");
+        assert!(
+            !line.is_empty(),
+            "tunnel closed before announcing a udp address"
+        );
         let text = String::from_utf8_lossy(&line).to_string();
         if let Some(address) = text.strip_prefix("UDP listening on ") {
             return address.trim().to_string();
@@ -1044,9 +1046,17 @@ fn udp_datagrams_reach_every_peer() {
     .unwrap();
     let ticket = read_ticket(&mut listen);
 
-    let client_addr = format!("127.0.0.1:{}", random_port());    let mut connect = duct::cmd(
+    let client_addr = format!("127.0.0.1:{}", random_port());
+    let mut connect = duct::cmd(
         dumbpipe_bin(),
-        ["connect-udp", "--relay", RELAYS[2], "--addr", &client_addr, &ticket],
+        [
+            "connect-udp",
+            "--relay",
+            RELAYS[2],
+            "--addr",
+            &client_addr,
+            &ticket,
+        ],
     )
     .env_remove("RUST_LOG")
     .stderr_to_stdout()
@@ -1091,7 +1101,10 @@ fn udp_datagrams_reach_every_peer() {
     let _ = connect.kill();
 }
 
-fn start_echo_tunnel(idle_secs: u64, connect_flags: &[&str]) -> (String, duct::ReaderHandle, duct::ReaderHandle) {
+fn start_echo_tunnel(
+    idle_secs: u64,
+    connect_flags: &[&str],
+) -> (String, duct::ReaderHandle, duct::ReaderHandle) {
     let backend = echo_tcp_backend();
     let idle = idle_secs.to_string();
     let mut listen = duct::cmd(
@@ -1146,18 +1159,23 @@ fn echo_once(host_port: &str, payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn connect_tcp_multiplexes_many_flows_on_a_pool() {
-    let (host_port, listen, connect) =
-        start_echo_tunnel(30, &["--mux", "1", "--mux-streams", "2"]);
+    let (host_port, listen, connect) = start_echo_tunnel(30, &["--mux", "1", "--mux-streams", "2"]);
     for round in 0..5 {
         let payload = format!("sequential-{round}");
-        assert_eq!(echo_once(&host_port, payload.as_bytes()), payload.as_bytes());
+        assert_eq!(
+            echo_once(&host_port, payload.as_bytes()),
+            payload.as_bytes()
+        );
     }
     let mut handles = Vec::new();
     for index in 0..4 {
         let host_port = host_port.clone();
         handles.push(std::thread::spawn(move || {
             let payload = format!("parallel-{index}");
-            assert_eq!(echo_once(&host_port, payload.as_bytes()), payload.as_bytes());
+            assert_eq!(
+                echo_once(&host_port, payload.as_bytes()),
+                payload.as_bytes()
+            );
         }));
     }
     for handle in handles {
@@ -1172,8 +1190,167 @@ fn connect_tcp_without_multiplexing_still_forwards() {
     let (host_port, listen, connect) = start_echo_tunnel(30, &["--mux", "0"]);
     for round in 0..3 {
         let payload = format!("legacy-{round}");
-        assert_eq!(echo_once(&host_port, payload.as_bytes()), payload.as_bytes());
+        assert_eq!(
+            echo_once(&host_port, payload.as_bytes()),
+            payload.as_bytes()
+        );
     }
     let _ = listen.kill();
     let _ = connect.kill();
+}
+
+#[test]
+fn bulk_stream_reserves_its_connection() {
+    use std::io::BufRead;
+    use std::sync::Mutex;
+
+    let backend = echo_tcp_backend();
+    let mut listen = duct::cmd(
+        dumbpipe_bin(),
+        ["listen-tcp", "--relay", RELAYS[2], "--host", &backend],
+    )
+    .env_remove("RUST_LOG")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let ticket = read_ticket(&mut listen);
+
+    let host_port = format!("127.0.0.1:{}", random_port());
+    let connect = duct::cmd(
+        dumbpipe_bin(),
+        [
+            "connect-tcp",
+            "--relay",
+            RELAYS[2],
+            "--addr",
+            &host_port,
+            "--mux",
+            "2",
+            "--mux-streams",
+            "50",
+            "--bulk-threshold",
+            "4096",
+            &ticket,
+        ],
+    )
+    .env("RUST_LOG", "info")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let sink = seen.clone();
+    thread::spawn(move || {
+        let mut connect = std::io::BufReader::new(connect);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match connect.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => sink.lock().unwrap().push_str(&line),
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_secs(4));
+
+    let payload = vec![b'z'; 64 * 1024];
+    assert_eq!(echo_once(&host_port, &payload), payload);
+    let quiet = echo_once(&host_port, b"quiet");
+    assert_eq!(quiet, b"quiet");
+
+    let mut announced = String::new();
+    for _ in 0..20 {
+        announced = seen.lock().unwrap().clone();
+        if announced.contains("reserved for bulk traffic") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        announced.contains("reserved for bulk traffic"),
+        "a 64 KiB stream did not reserve its connection, log was:\n{announced}"
+    );
+    assert!(
+        announced.contains("2 of 2 multiplexed connections warm"),
+        "pool was not warm as configured, log was:\n{announced}"
+    );
+    let _ = listen.kill();
+}
+
+#[test]
+fn quiet_requests_reserve_a_connection_too() {
+    use std::io::BufRead;
+    use std::sync::Mutex;
+
+    let backend = echo_tcp_backend();
+    let mut listen = duct::cmd(
+        dumbpipe_bin(),
+        ["listen-tcp", "--relay", RELAYS[2], "--host", &backend],
+    )
+    .env_remove("RUST_LOG")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let ticket = read_ticket(&mut listen);
+    let host_port = format!("127.0.0.1:{}", random_port());
+    let connect = duct::cmd(
+        dumbpipe_bin(),
+        [
+            "connect-tcp",
+            "--relay",
+            RELAYS[2],
+            "--addr",
+            &host_port,
+            "--mux",
+            "2",
+            "--mux-streams",
+            "50",
+            "--fast-bytes",
+            "4096",
+            "--fast-ms",
+            "5000",
+            "--fast-mark",
+            "3",
+            &ticket,
+        ],
+    )
+    .env("RUST_LOG", "info")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let seen = Arc::new(Mutex::new(String::new()));
+    let sink = seen.clone();
+    thread::spawn(move || {
+        let mut connect = std::io::BufReader::new(connect);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match connect.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => sink.lock().unwrap().push_str(&line),
+            }
+        }
+    });
+    std::thread::sleep(Duration::from_secs(4));
+
+    for round in 0..8 {
+        let payload = format!("q{round}");
+        assert_eq!(
+            echo_once(&host_port, payload.as_bytes()),
+            payload.as_bytes()
+        );
+    }
+
+    let mut announced = String::new();
+    for _ in 0..100 {
+        announced = seen.lock().unwrap().clone();
+        if announced.contains("kept for request traffic") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        announced.contains("kept for request traffic"),
+        "short streams did not reserve a connection, log was:\n{announced}"
+    );
+    let _ = listen.kill();
 }
