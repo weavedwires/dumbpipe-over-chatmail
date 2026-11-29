@@ -950,3 +950,230 @@ fn connect_tcp_idle_timeout_keeps_active_connection() {
         ),
     }
 }
+
+fn echo_tcp_backend() -> String {
+    let addr = format!("127.0.0.1:{}", random_port());
+    let bind = addr.clone();
+    std::thread::spawn(move || {
+        let Ok(server) = TcpListener::bind(&bind) else {
+            return;
+        };
+        for stream in server.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while matches!(stream.read(&mut buf), Ok(n) if n > 0) {
+                    let read = buf.to_vec();
+                    if stream.write_all(&read).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    addr
+}
+
+fn read_ticket(mut reader: impl Read) -> String {
+    loop {
+        let line = read_ascii_lines(1, &mut reader).expect("read tunnel header");
+        assert!(!line.is_empty(), "tunnel closed before printing a ticket");
+        let text = String::from_utf8_lossy(&line).to_string();
+        if let Some(ticket) = text
+            .split_ascii_whitespace()
+            .find(|token| token.starts_with("node"))
+        {
+            return ticket.to_string();
+        }
+    }
+}
+
+fn read_udp_address(mut reader: impl Read) -> String {
+    loop {
+        let line = read_ascii_lines(1, &mut reader).expect("read udp header");
+        assert!(!line.is_empty(), "tunnel closed before announcing a udp address");
+        let text = String::from_utf8_lossy(&line).to_string();
+        if let Some(address) = text.strip_prefix("UDP listening on ") {
+            return address.trim().to_string();
+        }
+    }
+}
+
+fn echo_udp_backend() -> String {
+    let addr = format!("127.0.0.1:{}", random_port());
+    let bind = addr.clone();
+    std::thread::spawn(move || {
+        let Ok(socket) = std::net::UdpSocket::bind(&bind) else {
+            return;
+        };
+        let mut buf = [0u8; 2048];
+        while let Ok((len, peer)) = socket.recv_from(&mut buf) {
+            let _ = socket.send_to(&buf[..len], peer);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    addr
+}
+
+fn roundtrip_udp(socket: &std::net::UdpSocket, peer: &str, payload: &[u8]) -> bool {
+    let mut buf = [0u8; 2048];
+    for _ in 0..10 {
+        if socket.send_to(payload, peer).is_err() {
+            return false;
+        }
+        match socket.recv_from(&mut buf) {
+            Ok((len, _)) if &buf[..len] == payload => return true,
+            Ok(_) => continue,
+            Err(_) => continue,
+        }
+    }
+    false
+}
+
+#[test]
+fn udp_datagrams_reach_every_peer() {
+    let backend = echo_udp_backend();
+    let mut listen = duct::cmd(
+        dumbpipe_bin(),
+        ["listen-udp", "--relay", RELAYS[2], "--host", &backend],
+    )
+    .env_remove("RUST_LOG")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let ticket = read_ticket(&mut listen);
+
+    let client_addr = format!("127.0.0.1:{}", random_port());    let mut connect = duct::cmd(
+        dumbpipe_bin(),
+        ["connect-udp", "--relay", RELAYS[2], "--addr", &client_addr, &ticket],
+    )
+    .env_remove("RUST_LOG")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let client_addr = read_udp_address(&mut connect);
+    std::thread::sleep(Duration::from_secs(2));
+
+    let first = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let second = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    first
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    second
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut first_buf = [0u8; 2048];
+    let mut second_buf = [0u8; 2048];
+    let mut first_ok = false;
+    let mut second_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        first.send_to(b"first", &client_addr).ok();
+        second.send_to(b"second", &client_addr).ok();
+        if let Ok((len, _)) = first.recv_from(&mut first_buf) {
+            first_ok |= &first_buf[..len] == b"first";
+        }
+        if let Ok((len, _)) = second.recv_from(&mut second_buf) {
+            second_ok |= &second_buf[..len] == b"second";
+        }
+        if first_ok && second_ok {
+            break;
+        }
+    }
+    assert!(first_ok, "first peer never got its datagram back");
+    assert!(second_ok, "second peer never got its datagram back");
+    assert!(
+        roundtrip_udp(&first, &client_addr, b"again"),
+        "first peer failed after a second round"
+    );
+    let _ = listen.kill();
+    let _ = connect.kill();
+}
+
+fn start_echo_tunnel(idle_secs: u64, connect_flags: &[&str]) -> (String, duct::ReaderHandle, duct::ReaderHandle) {
+    let backend = echo_tcp_backend();
+    let idle = idle_secs.to_string();
+    let mut listen = duct::cmd(
+        dumbpipe_bin(),
+        [
+            "listen-tcp",
+            "--relay",
+            RELAYS[2],
+            "--host",
+            &backend,
+            "--idle-timeout",
+            &idle,
+        ],
+    )
+    .env_remove("RUST_LOG")
+    .stderr_to_stdout()
+    .reader()
+    .unwrap();
+    let ticket = read_ticket(&mut listen);
+    let host_port = format!("127.0.0.1:{}", random_port());
+    let mut args: Vec<String> = vec![
+        "connect-tcp".to_string(),
+        "--relay".to_string(),
+        RELAYS[2].to_string(),
+        "--addr".to_string(),
+        host_port.clone(),
+        "--idle-timeout".to_string(),
+        idle,
+    ];
+    args.extend(connect_flags.iter().map(|flag| flag.to_string()));
+    args.push(ticket);
+    let connect = duct::cmd(dumbpipe_bin(), args)
+        .env_remove("RUST_LOG")
+        .stderr_to_stdout()
+        .reader()
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    (host_port, listen, connect)
+}
+
+fn echo_once(host_port: &str, payload: &[u8]) -> Vec<u8> {
+    let mut stream = TcpStream::connect(host_port).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream.write_all(payload).unwrap();
+    stream.flush().unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    stream.read_exact(&mut buf).unwrap();
+    buf
+}
+
+#[test]
+fn connect_tcp_multiplexes_many_flows_on_a_pool() {
+    let (host_port, listen, connect) =
+        start_echo_tunnel(30, &["--mux", "1", "--mux-streams", "2"]);
+    for round in 0..5 {
+        let payload = format!("sequential-{round}");
+        assert_eq!(echo_once(&host_port, payload.as_bytes()), payload.as_bytes());
+    }
+    let mut handles = Vec::new();
+    for index in 0..4 {
+        let host_port = host_port.clone();
+        handles.push(std::thread::spawn(move || {
+            let payload = format!("parallel-{index}");
+            assert_eq!(echo_once(&host_port, payload.as_bytes()), payload.as_bytes());
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("parallel flow failed");
+    }
+    let _ = listen.kill();
+    let _ = connect.kill();
+}
+
+#[test]
+fn connect_tcp_without_multiplexing_still_forwards() {
+    let (host_port, listen, connect) = start_echo_tunnel(30, &["--mux", "0"]);
+    for round in 0..3 {
+        let payload = format!("legacy-{round}");
+        assert_eq!(echo_once(&host_port, payload.as_bytes()), payload.as_bytes());
+    }
+    let _ = listen.kill();
+    let _ = connect.kill();
+}

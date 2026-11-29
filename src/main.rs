@@ -1,21 +1,26 @@
 //! Command line arguments.
 use std::{
+    collections::HashMap,
     fs, io,
     net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6, ToSocketAddrs},
     path::PathBuf,
     str::FromStr,
-    sync::{atomic::AtomicU64, atomic::Ordering, Arc, LazyLock, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock, OnceLock,
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
-use dumbpipe::NodeTicket;
-#[cfg(unix)]
-use iroh::endpoint::Connection as IrohConnection;
+use dumbpipe::{
+    link::{Datagrams, Plan, Server, Streams},
+    NodeTicket,
+};
 use iroh::{
     dns::DnsResolver,
-    endpoint::{Incoming, RecvStream, SendStream},
+    endpoint::{RecvStream, SendStream},
     Endpoint, NodeAddr, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
 #[cfg(unix)]
@@ -32,6 +37,9 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 const COPY_BUF_SIZE: usize = 16 * 1024;
 const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: u64 = 120;
+const DEFAULT_MUX_CONNECTIONS: usize = 4;
+const DEFAULT_MUX_STREAMS: usize = 50;
+const DEFAULT_UDP_PEER_TTL: u64 = 60;
 
 /// Name of the file, in the directory where the program is run, used to
 /// persist the secret key for reuse across invocations.
@@ -308,8 +316,34 @@ pub struct ListenTcpArgs {
 pub struct ListenUdpArgs {
     #[clap(long)]
     pub host: String,
+
+    /// Seconds of silence after which a client peer's local UDP socket is closed.
+    #[clap(long = "peer-ttl", default_value_t = DEFAULT_UDP_PEER_TTL, value_name = "SECS")]
+    pub peer_ttl: u64,
+
     #[clap(flatten)]
     pub common: CommonArgs,
+}
+
+#[derive(Parser, Debug)]
+pub struct MuxArgs {
+    /// Starting number of QUIC connections kept warm. Every forwarded connection
+    /// rides as a stream on one of them; when all of them carry `--mux-streams`
+    /// streams, another connection is dialed and kept. 0 opens a fresh connection
+    /// per forwarded connection.
+    #[clap(long = "mux", default_value_t = DEFAULT_MUX_CONNECTIONS, value_name = "CONNS")]
+    pub connections: usize,
+
+    /// How many virtual connections one multiplexed QUIC connection may carry at
+    /// the same time before another real connection is spawned.
+    #[clap(long = "mux-streams", default_value_t = DEFAULT_MUX_STREAMS, value_name = "STREAMS")]
+    pub streams: usize,
+}
+
+impl MuxArgs {
+    fn plan(&self) -> Option<Plan> {
+        Plan::new(self.connections, self.streams)
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -322,6 +356,9 @@ pub struct ConnectTcpArgs {
 
     /// The endpoint to connect to
     pub ticket: NodeTicket,
+
+    #[clap(flatten)]
+    pub mux: MuxArgs,
 
     #[clap(flatten)]
     pub common: CommonArgs,
@@ -374,6 +411,9 @@ pub struct ConnectUnixArgs {
     pub ticket: NodeTicket,
 
     #[clap(flatten)]
+    pub mux: MuxArgs,
+
+    #[clap(flatten)]
     pub common: CommonArgs,
 }
 
@@ -382,92 +422,6 @@ pub struct ConnectUnixArgs {
 /// Each packet is encoded as a four-byte big-endian length followed by its
 /// payload. QUIC datagrams cannot be used here: their maximum size depends on
 /// the path, and sending can fail when the datagram buffer is full.
-async fn forward_udp_stream(
-    mut send: SendStream,
-    mut recv: RecvStream,
-    udp: tokio::net::UdpSocket,
-) -> Result<()> {
-    let token = CancellationToken::new();
-    let udp = std::sync::Arc::new(udp);
-    // The remote peer for an unconnected UDP socket.
-    // This is the address of the local application that sends us packets.
-    // It is None until the first packet is received.
-    let remote_udp_peer = std::sync::Arc::new(tokio::sync::Mutex::new(None::<SocketAddr>));
-    let is_connected_udp = udp.peer_addr().is_ok();
-
-    // Stream -> UDP
-    let t1 = tokio::spawn({
-        let udp = udp.clone();
-        let token = token.clone();
-        let remote_udp_peer = remote_udp_peer.clone();
-        async move {
-            loop {
-                tokio::select! {
-                    len = recv.read_u32() => {
-                        let len = len.context("read UDP frame length")?;
-                        ensure!(len <= 65_535, "UDP frame is too large: {len} bytes");
-                        let mut pkt = vec![0; len as usize];
-                        recv.read_exact(&mut pkt).await.context("read UDP frame")?;
-                        if is_connected_udp {
-                            udp.send(&pkt).await.context("send UDP packet")?;
-                        } else if let Some(peer) = *remote_udp_peer.lock().await {
-                            udp.send_to(&pkt, peer).await.context("send UDP packet")?;
-                        }
-                    }
-                    _ = token.cancelled() => break,
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
-
-    // UDP -> stream
-    let t2 = tokio::spawn({
-        let udp = udp.clone();
-        let token = token.clone();
-        async move {
-            let mut buf = vec![0u8; 65536];
-            loop {
-                tokio::select! {
-                    res = udp.recv_from(&mut buf) => {
-                        let (len, src) = res.context("recv udp")?;
-                        if !is_connected_udp {
-                            // This is the `connect-udp` case. We are acting as a server
-                            // for a local application. Keep the latest source address:
-                            // clients such as Hysteria may recreate their UDP socket
-                            // and therefore change the source port between sessions.
-                            let mut peer = remote_udp_peer.lock().await;
-                            if *peer != Some(src) {
-                                tracing::info!("established udp session with {}", src);
-                            }
-                            *peer = Some(src);
-                        }
-                        send.write_u32(len as u32)
-                            .await
-                            .context("write UDP frame length")?;
-                        send.write_all(&buf[..len])
-                            .await
-                            .context("write UDP frame")?;
-                    }
-                    _ = token.cancelled() => break,
-                }
-            }
-            Ok::<(), anyhow::Error>(())
-        }
-    });
-
-    // Wait for first task to finish or ctrl-c
-    let shutdown = shutdown_token();
-    tokio::select! {
-        _ = shutdown.cancelled() => {
-            token.cancel();
-        }
-        res = t1 => res.context("stream->udp task")??,
-        res = t2 => res.context("udp->stream task")??,
-    }
-    Ok(())
-}
-
 struct IdleWatch {
     start: Instant,
     last: AtomicU64,
@@ -941,53 +895,24 @@ dumbpipe connect {short}"
         );
     }
 
-    loop {
-        let Some(incoming) = endpoint.accept().await else {
-            break;
-        };
-        let connection = match incoming.await {
-            Ok(connection) => connection,
-            Err(cause) => {
-                tracing::warn!("error accepting connection: {}", cause);
-                // if accept fails, we want to continue accepting connections
-                continue;
-            }
-        };
-        let remote_endpoint_id = connection.remote_node_id().context("no peer certificate")?;
-        tracing::info!("got connection from {}", remote_endpoint_id);
-        let (s, mut r) = match connection.accept_bi().await {
-            Ok(x) => x,
-            Err(cause) => {
-                tracing::warn!("error accepting stream: {}", cause);
-                // if accept_bi fails, we want to continue accepting connections
-                continue;
-            }
-        };
-        tracing::info!("accepted bidi stream from {}", remote_endpoint_id);
-        if !args.common.is_custom_alpn() {
-            // read the handshake and verify it
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
-            r.read_exact(&mut buf)
-                .await
-                .context("failed to read handshake")?;
-            ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
-        }
-        if args.recv_only {
-            tracing::info!(
-                "forwarding stdout to {} (ignoring stdin)",
-                remote_endpoint_id
-            );
-            Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle)
-                .forward()
-                .await?;
-        } else {
-            tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
-            Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle)
-                .forward()
-                .await?;
-        }
-        // stop accepting connections after the first successful one
-        break;
+    let (s, mut r) = Server::accept_one(&endpoint).await?;
+    if !args.common.is_custom_alpn() {
+        let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
+        r.read_exact(&mut buf)
+            .await
+            .context("failed to read handshake")?;
+        ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+    }
+    if args.recv_only {
+        tracing::info!("forwarding stdout to the peer (ignoring stdin)");
+        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle)
+            .forward()
+            .await?;
+    } else {
+        tracing::info!("forwarding stdin/stdout to the peer");
+        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle)
+            .forward()
+            .await?;
     }
     endpoint.close().await;
     Ok(())
@@ -1078,6 +1003,7 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
         next: io::Result<(tokio::net::TcpStream, SocketAddr)>,
         addr: NodeAddr,
         endpoint: Endpoint,
+        streams: Option<Arc<Streams>>,
         handshake: bool,
         alpn: &[u8],
         idle: Option<Duration>,
@@ -1086,14 +1012,26 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
         let (tcp_recv, tcp_send) = tcp_stream.into_split();
         tracing::info!("got tcp connection from {}", tcp_addr);
         let remote_endpoint_id = addr.node_id;
-        let connection = endpoint
-            .connect(addr, alpn)
-            .await
-            .with_context(|| format!("error connecting to {remote_endpoint_id}"))?;
-        let (mut endpoint_send, endpoint_recv) = connection
-            .open_bi()
-            .await
-            .with_context(|| format!("error opening bidi stream to {remote_endpoint_id}"))?;
+        let (mut endpoint_send, endpoint_recv, lease) = match &streams {
+            Some(streams) => {
+                let (send, recv, lease) = streams
+                    .open()
+                    .await
+                    .with_context(|| format!("error opening a stream to {remote_endpoint_id}"))?;
+                (send, recv, Some(lease))
+            }
+            None => {
+                let connection = endpoint
+                    .connect(addr, alpn)
+                    .await
+                    .with_context(|| format!("error connecting to {remote_endpoint_id}"))?;
+                let (send, recv) = connection
+                    .open_bi()
+                    .await
+                    .with_context(|| format!("error opening bidi stream to {remote_endpoint_id}"))?;
+                (send, recv, None)
+            }
+        };
         // send the handshake unless we are using a custom alpn
         // when using a custom alpn, everything is up to the user
         if handshake {
@@ -1107,30 +1045,39 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
         Connection::new(tcp_recv, tcp_send, endpoint_recv, endpoint_send, idle)
             .forward()
             .await?;
+        drop(lease);
         Ok(())
     }
     let addr = dial_addr(&args.ticket, args.common.no_direct);
     let handshake = !args.common.is_custom_alpn();
     let alpn = args.common.alpn()?;
     let idle = args.common.idle_timeout();
+    let streams = match args.mux.plan() {
+        Some(plan) => Some(Arc::new(
+            Streams::warm(&endpoint, addr.clone(), alpn.clone(), plan).await,
+        )),
+        None => None,
+    };
     for listener in tcp_listeners {
         let endpoint = endpoint.clone();
         let addr = addr.clone();
         let alpn = alpn.clone();
+        let streams = streams.clone();
         tokio::spawn(async move {
             loop {
                 let next = listener.accept().await;
                 let endpoint = endpoint.clone();
                 let addr = addr.clone();
                 let alpn = alpn.clone();
+                let streams = streams.clone();
                 tokio::spawn(async move {
                     if let Err(cause) =
-                        handle_tcp_accept(next, addr, endpoint, handshake, &alpn, idle).await
+                        handle_tcp_accept(next, addr, endpoint, streams, handshake, &alpn, idle).await
                     {
                         // log error at warn level
                         //
                         // we should know about it, but it's not fatal
-                        tracing::warn!("error handling connection: {}", cause);
+                        tracing::warn!("error handling connection: {cause:#}");
                     }
                 });
             }
@@ -1180,86 +1127,44 @@ dumbpipe connect-tcp {short}"
             .map_or("None".to_string(), |url| url.as_str().to_string())
     );
 
-    // handle a new incoming connection on the endpoint
-    async fn handle_endpoint_accept(
-        accepting: Incoming,
-        addrs: Vec<std::net::SocketAddr>,
-        handshake: bool,
-        idle: Option<Duration>,
-    ) -> Result<()> {
-        let connection = accepting.await.context("error accepting connection")?;
-        let remote_endpoint_id = connection.remote_node_id().context("no peer certificate")?;
-        tracing::info!("got connection from {}", remote_endpoint_id);
-        // Accept bidi streams in a loop: the connecting side may reuse a single
-        // QUIC connection and open a new stream for every forwarded TCP
-        // connection, so handle all of them rather than only the first.
-        loop {
-            let (s, r) = match connection.accept_bi().await {
-                Ok(stream) => stream,
-                Err(cause) => {
-                    tracing::debug!("connection from {} closed: {}", remote_endpoint_id, cause);
-                    break;
-                }
-            };
-            tracing::info!("accepted bidi stream from {}", remote_endpoint_id);
-            let addrs = addrs.clone();
-            tokio::spawn(async move {
-                if let Err(cause) = handle_endpoint_stream(s, r, addrs, handshake, idle).await {
-                    tracing::warn!("error handling stream: {}", cause);
-                }
-            });
-        }
-        Ok(())
-    }
-
-    async fn handle_endpoint_stream(
-        s: SendStream,
-        mut r: RecvStream,
-        addrs: Vec<std::net::SocketAddr>,
-        handshake: bool,
-        idle: Option<Duration>,
-    ) -> Result<()> {
-        if handshake {
-            // read the handshake and verify it
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
-            r.read_exact(&mut buf)
-                .await
-                .context("failed to read handshake")?;
-            ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
-        }
-        let connection = tokio::net::TcpStream::connect(addrs.as_slice())
-            .await
-            .with_context(|| format!("error connecting to {addrs:?}"))?;
-        let (read, write) = connection.into_split();
-        Connection::new(read, write, r, s, idle).forward().await?;
-        Ok(())
-    }
-
-    loop {
-        let shutdown = shutdown_token();
-        let incoming = select! {
-            incoming = endpoint.accept() => incoming,
-            _ = shutdown.cancelled() => {
-                eprintln!("got ctrl-c, exiting");
-                break;
-            }
-        };
-        let Some(incoming) = incoming else {
-            break;
-        };
+    let handshake = !args.common.is_custom_alpn();
+    let idle = args.common.idle_timeout();
+    let shutdown = shutdown_token();
+    let serving = Server::serve(&endpoint, move |s, r| {
         let addrs = addrs.clone();
-        let handshake = !args.common.is_custom_alpn();
-        let idle = args.common.idle_timeout();
-        tokio::spawn(async move {
-            if let Err(cause) = handle_endpoint_accept(incoming, addrs, handshake, idle).await {
-                // log error at warn level
-                //
-                // we should know about it, but it's not fatal
-                tracing::warn!("error handling connection: {}", cause);
+        async move {
+            if let Err(cause) = forward_endpoint_stream(s, r, addrs, handshake, idle).await {
+                tracing::warn!("error handling stream: {cause:#}");
             }
-        });
+        }
+    });
+    select! {
+        res = serving => res?,
+        _ = shutdown.cancelled() => eprintln!("got ctrl-c, exiting"),
     }
     endpoint.close().await;
+    Ok(())
+}
+
+async fn forward_endpoint_stream(
+    s: SendStream,
+    mut r: RecvStream,
+    addrs: Vec<std::net::SocketAddr>,
+    handshake: bool,
+    idle: Option<Duration>,
+) -> Result<()> {
+    if handshake {
+        let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
+        r.read_exact(&mut buf)
+            .await
+            .context("failed to read handshake")?;
+        ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+    }
+    let connection = tokio::net::TcpStream::connect(addrs.as_slice())
+        .await
+        .with_context(|| format!("error connecting to {addrs:?}"))?;
+    let (read, write) = connection.into_split();
+    Connection::new(read, write, r, s, idle).forward().await?;
     Ok(())
 }
 
@@ -1317,95 +1222,45 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
             .map_or("None".to_string(), |url| url.as_str().to_string())
     );
 
-    // handle a new incoming connection on the endpoint
-    async fn handle_endpoint_accept(
-        accepting: Incoming,
-        socket_path: PathBuf,
-        handshake: bool,
-        idle: Option<Duration>,
-    ) -> Result<()> {
-        tracing::trace!("accepting connection");
-        let connection = accepting.await.context("error accepting connection")?;
-        let remote_endpoint_id = connection.remote_node_id().context("no peer certificate")?;
-        tracing::info!("got connection from {}", remote_endpoint_id);
-        // Accept bidi streams in a loop: the connecting side may reuse a single
-        // QUIC connection and open a new stream for every forwarded connection,
-        // so handle all of them rather than only the first.
-        loop {
-            let (s, r) = match connection.accept_bi().await {
-                Ok(stream) => stream,
-                Err(cause) => {
-                    tracing::debug!("connection from {} closed: {}", remote_endpoint_id, cause);
-                    break;
-                }
-            };
-            tracing::info!("accepted bidi stream from {}", remote_endpoint_id);
-            let socket_path = socket_path.clone();
-            tokio::spawn(async move {
-                if let Err(cause) = handle_endpoint_stream(s, r, socket_path, handshake, idle).await
-                {
-                    tracing::warn!("error handling stream: {}", cause);
-                }
-            });
-        }
-        Ok(())
-    }
-
-    async fn handle_endpoint_stream(
-        s: SendStream,
-        mut r: RecvStream,
-        socket_path: PathBuf,
-        handshake: bool,
-        idle: Option<Duration>,
-    ) -> Result<()> {
-        if handshake {
-            // read the handshake and verify it
-            tracing::trace!("reading handshake");
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
-            r.read_exact(&mut buf)
-                .await
-                .context("failed to read handshake")?;
-            ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
-            tracing::trace!("handshake verified");
-        }
-        tracing::trace!("connecting to backend socket {:?}", socket_path);
-        let connection = UnixStream::connect(&socket_path)
-            .await
-            .with_context(|| format!("error connecting to {socket_path:?}"))?;
-        tracing::trace!("connected to backend socket");
-        let (read, write) = connection.into_split();
-        tracing::trace!("starting forward_bidi");
-        Connection::new(read, write, r, s, idle).forward().await?;
-        tracing::trace!("forward_bidi finished");
-        Ok(())
-    }
-
-    loop {
-        let shutdown = shutdown_token();
-        let incoming = select! {
-            incoming = endpoint.accept() => incoming,
-            _ = shutdown.cancelled() => {
-                eprintln!("got ctrl-c, exiting");
-                break;
-            }
-        };
-        let Some(incoming) = incoming else {
-            break;
-        };
+    let handshake = !args.common.is_custom_alpn();
+    let idle = args.common.idle_timeout();
+    let shutdown = shutdown_token();
+    let serving = Server::serve(&endpoint, move |s, r| {
         let socket_path = socket_path.clone();
-        let handshake = !args.common.is_custom_alpn();
-        let idle = args.common.idle_timeout();
-        tokio::spawn(async move {
-            if let Err(cause) = handle_endpoint_accept(incoming, socket_path, handshake, idle).await
-            {
-                // log error at warn level
-                //
-                // we should know about it, but it's not fatal
-                tracing::warn!("error handling connection: {}", cause);
+        async move {
+            if let Err(cause) = forward_unix_stream(s, r, socket_path, handshake, idle).await {
+                tracing::warn!("error handling stream: {cause:#}");
             }
-        });
+        }
+    });
+    select! {
+        res = serving => res?,
+        _ = shutdown.cancelled() => eprintln!("got ctrl-c, exiting"),
     }
     endpoint.close().await;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn forward_unix_stream(
+    s: SendStream,
+    mut r: RecvStream,
+    socket_path: PathBuf,
+    handshake: bool,
+    idle: Option<Duration>,
+) -> Result<()> {
+    if handshake {
+        let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
+        r.read_exact(&mut buf)
+            .await
+            .context("failed to read handshake")?;
+        ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
+    }
+    let connection = UnixStream::connect(&socket_path)
+        .await
+        .with_context(|| format!("error connecting to {socket_path:?}"))?;
+    let (read, write) = connection.into_split();
+    Connection::new(read, write, r, s, idle).forward().await?;
     Ok(())
 }
 
@@ -1448,11 +1303,15 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
 
     let addr = dial_addr(&args.ticket, args.common.no_direct);
     tracing::info!("connecting to remote endpoint: {:?}", addr);
-    let connection = endpoint
-        .connect(addr.clone(), &args.common.alpn()?)
-        .await
-        .context("failed to connect to remote endpoint")?;
-    tracing::info!("connected to remote endpoint successfully");
+    let alpn = args.common.alpn()?;
+    let streams = Streams::warm(
+        &endpoint,
+        addr.clone(),
+        alpn,
+        args.mux.plan().context("mux pool is disabled")?,
+    )
+    .await;
+    tracing::info!("warm pool ready for {addr:?}");
 
     let unix_listener = UnixListener::bind(&socket_path)
         .with_context(|| format!("failed to bind Unix socket at {socket_path:?}"))?;
@@ -1464,7 +1323,7 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
 
     async fn handle_unix_accept(
         next: io::Result<(UnixStream, tokio::net::unix::SocketAddr)>,
-        connection: IrohConnection,
+        streams: Arc<Streams>,
         handshake: bool,
         idle: Option<Duration>,
     ) -> Result<()> {
@@ -1473,34 +1332,28 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
         let (unix_recv, unix_send) = unix_stream.into_split();
         tracing::trace!("got unix connection from {:?}", unix_addr);
 
-        tracing::trace!("opening bidi stream");
-        let (mut endpoint_send, endpoint_recv) = connection
-            .open_bi()
+        let (mut endpoint_send, endpoint_recv, lease) = streams
+            .open()
             .await
             .context("error opening bidi stream")?;
-        tracing::trace!("bidi stream opened");
 
         // send the handshake unless we are using a custom alpn
         // when using a custom alpn, everything is up to the user
         if handshake {
-            tracing::trace!("sending handshake");
-            // the connecting side must write first. we don't know if there will be something
-            // on stdin, so just write a handshake.
             endpoint_send
                 .write_all(&dumbpipe::HANDSHAKE)
                 .await
                 .context("failed to write handshake")?;
-            tracing::trace!("handshake sent");
         }
 
-        tracing::trace!("starting forward_bidi");
         Connection::new(unix_recv, unix_send, endpoint_recv, endpoint_send, idle)
             .forward()
             .await?;
-        tracing::trace!("forward_bidi finished");
+        drop(lease);
         Ok(())
     }
 
+    let streams = Arc::new(streams);
     tracing::info!("entering accept loop");
     loop {
         // also wait for ctrl-c here so we can use it before accepting a connection
@@ -1513,18 +1366,16 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
             }
         };
         tracing::trace!("accepted a local connection");
-        let connection = connection.clone();
+        let streams = streams.clone();
         let handshake = !args.common.is_custom_alpn();
         let idle = args.common.idle_timeout();
         tokio::spawn(async move {
-            tracing::trace!("spawning handler task");
-            if let Err(cause) = handle_unix_accept(next, connection, handshake, idle).await {
+            if let Err(cause) = handle_unix_accept(next, streams, handshake, idle).await {
                 // log error at warn level
                 //
                 // we should know about it, but it's not fatal
-                tracing::warn!("error handling connection: {}", cause);
+                tracing::warn!("error handling connection: {cause:#}");
             }
-            tracing::trace!("handler task finished");
         });
     }
 
@@ -1583,7 +1434,7 @@ async fn main() -> Result<()> {
 
 /// Listen on a magicsocket and forward incoming connections to a UDP socket.
 async fn listen_udp(args: ListenUdpArgs) -> Result<()> {
-    let addrs = match args.host.to_socket_addrs() {
+    let backend = match args.host.to_socket_addrs() {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
         Err(e) => bail!("invalid host string {}: {}", args.host, e),
     };
@@ -1596,10 +1447,7 @@ async fn listen_udp(args: ListenUdpArgs) -> Result<()> {
     short.direct_addresses.clear();
     let short = NodeTicket::new(short);
 
-    eprintln!(
-        "Forwarding incoming magic connections to UDP '{}'.",
-        args.host
-    );
+    eprintln!("Forwarding incoming datagrams to UDP '{}'.", args.host);
     eprintln!("To connect, use e.g.:");
     eprintln!("dumbpipe connect-udp --addr 0.0.0.0:0 {ticket}");
     if args.common.verbose > 0 {
@@ -1609,80 +1457,93 @@ dumbpipe connect-udp --addr 0.0.0.0:0 {short}"
         );
     }
 
-    async fn handle_magic_udp(
-        accepting: Incoming,
-        addrs: Vec<std::net::SocketAddr>,
-        handshake: bool,
-    ) -> Result<()> {
-        let conn = accepting.await.context("accept connection")?;
-        let remote_node_id = conn.remote_node_id()?;
-        tracing::info!("got connection from {}", remote_node_id);
-
-        // Accept bidi streams in a loop: the connecting side may reuse a single
-        // QUIC connection and open a new stream for every forwarded connection,
-        // so handle all of them rather than only the first.
-        loop {
-            let (s, r) = match conn.accept_bi().await {
-                Ok(stream) => stream,
-                Err(cause) => {
-                    tracing::debug!("connection from {} closed: {}", remote_node_id, cause);
-                    break;
-                }
-            };
-            let addrs = addrs.clone();
-            tokio::spawn(async move {
-                if let Err(cause) = handle_magic_udp_stream(s, r, addrs, handshake).await {
-                    tracing::warn!("error handling stream: {cause:#}");
-                }
-            });
-        }
-        Ok(())
-    }
-
-    async fn handle_magic_udp_stream(
-        s: SendStream,
-        mut r: RecvStream,
-        addrs: Vec<std::net::SocketAddr>,
-        handshake: bool,
-    ) -> Result<()> {
-        if handshake {
-            // read the handshake and verify it
-            let mut buf = [0u8; dumbpipe::HANDSHAKE.len()];
-            r.read_exact(&mut buf).await?;
-            ensure!(buf == dumbpipe::HANDSHAKE, "invalid handshake");
-        }
-
-        let udp = tokio::net::UdpSocket::bind("0.0.0.0:0")
-            .await
-            .context("bind udp socket")?;
-        udp.connect(&*addrs).await.context("udp connect")?;
-        tracing::info!("opened UDP stream <-> {}", addrs[0]);
-
-        forward_udp_stream(s, r, udp).await
-    }
-
-    loop {
-        let shutdown = shutdown_token();
-        let incoming = select! {
-            incoming = endpoint.accept() => incoming,
-            _ = shutdown.cancelled() => {
-                eprintln!("got ctrl-c, exiting");
-                break;
+    let ttl = Duration::from_secs(args.peer_ttl);
+    let shutdown = shutdown_token();
+    let serving = Datagrams::serve(&endpoint, move |link| {
+        let backend = backend.clone();
+        async move {
+            if let Err(cause) = serve_datagram_peers(link, backend, ttl).await {
+                tracing::warn!("error serving datagrams: {cause:#}");
             }
-        };
-        let Some(incoming) = incoming else { break };
-        let addrs = addrs.clone();
-        let handshake = !args.common.is_custom_alpn();
-        tokio::spawn(async move {
-            if let Err(cause) = handle_magic_udp(incoming, addrs, handshake).await {
-                tracing::warn!("error handling connection: {cause:#}");
-            }
-        });
+        }
+    });
+    select! {
+        res = serving => res?,
+        _ = shutdown.cancelled() => eprintln!("got ctrl-c, exiting"),
     }
+    endpoint.close().await;
     Ok(())
 }
 
-/// Connect to a magicsocket and forward UDP packets bidirectionally.
+/// One local UDP socket per client peer, because replies from the backend can
+/// only be told apart by the port they arrive on. The socket is thin state: no
+/// stream, no connection, and it is reaped after `ttl` of silence.
+async fn serve_datagram_peers(
+    link: Datagrams,
+    backend: Vec<SocketAddr>,
+    ttl: Duration,
+) -> Result<()> {
+    type Peers = Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>;
+    let peers: Peers = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+    loop {
+        let frame = link.recv().await?;
+        let existing = {
+            let peers = peers.lock().await;
+            peers.get(&frame.peer).cloned()
+        };
+        let socket = match existing {
+            Some(socket) => socket,
+            None => {
+                let socket = Arc::new(
+                    tokio::net::UdpSocket::bind("0.0.0.0:0")
+                        .await
+                        .context("bind udp socket")?,
+                );
+                socket
+                    .connect(backend.as_slice())
+                    .await
+                    .context("udp connect")?;
+                tracing::info!("new datagram peer {} on {:?}", frame.peer, socket.local_addr());
+                peers.lock().await.insert(frame.peer, socket.clone());
+                spawn_datagram_replies(link.clone(), frame.peer, socket.clone(), peers.clone(), ttl);
+                socket
+            }
+        };
+        if let Err(cause) = socket.send(&frame.payload).await {
+            tracing::debug!("error sending to backend for {}: {cause}", frame.peer);
+        } else {
+            tracing::debug!("forwarded {} bytes to backend for {}", frame.payload.len(), frame.peer);
+        }
+    }
+}
+
+fn spawn_datagram_replies(
+    link: Datagrams,
+    peer: SocketAddr,
+    socket: Arc<tokio::net::UdpSocket>,
+    peers: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>,
+    ttl: Duration,
+) {
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 65536];
+        loop {
+            match timeout(ttl, socket.recv(&mut buf)).await {
+                Ok(Ok(len)) => {
+                    let sent = link.send(peer, &buf[..len]);
+                    tracing::debug!("reply {len} bytes to {peer}: {sent}");
+                }
+                Ok(Err(cause)) => {
+                    tracing::debug!("udp socket for {peer} failed: {cause}");
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        peers.lock().await.remove(&peer);
+        tracing::info!("datagram peer {peer} expired");
+    });
+}
+
 async fn connect_udp(args: ConnectUdpArgs) -> Result<()> {
     let addrs = args
         .addr
@@ -1690,32 +1551,48 @@ async fn connect_udp(args: ConnectUdpArgs) -> Result<()> {
         .context(format!("invalid host string {}", args.addr))?;
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
-    let udp = tokio::net::UdpSocket::bind(addrs.as_slice())
-        .await
-        .context("bind udp socket")?;
-    // This is the fix: get the actual local address and print it for the user.
-    // This is important if the user specifies port 0 to get a random free port.
-    let local_addr = udp
+    let socket = Arc::new(
+        tokio::net::UdpSocket::bind(addrs.as_slice())
+            .await
+            .context("bind udp socket")?,
+    );
+    let local_addr = socket
         .local_addr()
         .context("failed to get local udp address")?;
     eprintln!("UDP listening on {}", local_addr);
-    tracing::info!("UDP listening on {}", local_addr);
 
-    let addr = args.ticket.node_addr();
+    let addr = args.ticket.node_addr().clone();
     let remote_node_id = addr.node_id;
-    let connection = endpoint
-        .connect(addr.clone(), &args.common.alpn()?)
+    let link = Datagrams::dial(&endpoint, addr, args.common.alpn()?)
         .await
-        .context(format!("connect to {remote_node_id}"))?;
+        .with_context(|| format!("connect to {remote_node_id}"))?;
+    tracing::info!(
+        "datagram link to {remote_node_id} ready, {} byte payloads",
+        link.limit()
+    );
 
-    let (mut s, r) = connection.open_bi().await.context("open_bi")?;
-    if !args.common.is_custom_alpn() {
-        // The handshake is followed by framed UDP packets on this stream.
-        s.write_all(&dumbpipe::HANDSHAKE).await?;
+    let mut buf = vec![0u8; 65536];
+    let shutdown = shutdown_token();
+    loop {
+        select! {
+            res = socket.recv_from(&mut buf) => {
+                let (len, peer) = res.context("recv udp")?;
+                let sent = link.send(peer, &buf[..len]);
+                tracing::debug!("local {len} bytes from {peer} forwarded: {sent}");
+            }
+            res = link.recv() => {
+                let frame = res?;
+                tracing::debug!("frame {} bytes for {} arrived", frame.payload.len(), frame.peer);
+                socket
+                    .send_to(&frame.payload, frame.peer)
+                    .await
+                    .with_context(|| format!("send udp to {}", frame.peer))?;
+            }
+            _ = shutdown.cancelled() => break,
+        }
     }
-
-    tracing::info!("starting UDP <-> QUIC forwarding to {}", remote_node_id);
-    forward_udp_stream(s, r, udp).await
+    endpoint.close().await;
+    Ok(())
 }
 
 #[cfg(test)]
