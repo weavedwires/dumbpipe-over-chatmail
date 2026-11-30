@@ -15,7 +15,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use iroh::{
-    endpoint::{Connection as QuicConnection, Incoming, RecvStream, SendStream},
+    endpoint::{
+        ConnectOptions, Connection as QuicConnection, Incoming, RecvStream, SendStream,
+        TransportConfig, VarInt,
+    },
     Endpoint, NodeAddr,
 };
 use tokio::sync::Mutex;
@@ -24,6 +27,9 @@ const ADDRESS_V4: u8 = 4;
 const ADDRESS_V6: u8 = 6;
 const HEADER_LEN_V4: usize = 1 + 4 + 2;
 const HEADER_LEN_V6: usize = 1 + 16 + 2;
+
+/// Shortest keepalive a pool accepts: pings plus a few missed ones.
+const MIN_POOL_KEEPALIVE: Duration = Duration::from_secs(3);
 
 /// What a real connection has shown so far.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,12 +51,28 @@ pub struct Plan {
     pub fast_bytes: u64,
     pub fast_after_ms: u64,
     pub fast_mark: usize,
+    /// Ping interval for pooled connections. `None` keeps the endpoint default,
+    /// which notices a restarted peer only when the QUIC idle timeout expires.
+    pub keepalive: Option<Duration>,
 }
 
 impl Plan {
     /// `None` when the pool is disabled and every forwarded connection dials its own.
-    pub fn new(connections: usize, streams: usize, bulk_threshold: u64) -> Option<Self> {
-        Self::with_profiles(connections, streams, bulk_threshold, 64 * 1024, 1_000, 8)
+    pub fn new(
+        connections: usize,
+        streams: usize,
+        bulk_threshold: u64,
+        keepalive: Option<Duration>,
+    ) -> Option<Self> {
+        Self::with_profiles(
+            connections,
+            streams,
+            bulk_threshold,
+            64 * 1024,
+            1_000,
+            8,
+            keepalive,
+        )
     }
 
     pub fn with_profiles(
@@ -60,6 +82,7 @@ impl Plan {
         fast_bytes: u64,
         fast_after_ms: u64,
         fast_mark: usize,
+        keepalive: Option<Duration>,
     ) -> Option<Self> {
         (connections > 0).then(|| Self {
             connections,
@@ -68,7 +91,21 @@ impl Plan {
             fast_bytes,
             fast_after_ms,
             fast_mark: fast_mark.max(1),
+            keepalive: keepalive.map(|interval| interval.max(MIN_POOL_KEEPALIVE)),
         })
+    }
+
+    /// QUIC settings for pooled connections. A peer that restarts never sends
+    /// CONNECTION_CLOSE, so pings plus a short idle timeout are the only thing
+    /// that ends the dead connection instead of hanging every new stream on it.
+    fn transport_config(&self) -> Option<Arc<TransportConfig>> {
+        let keepalive = self.keepalive?;
+        let idle = keepalive * 3;
+        let millis = VarInt::from_u64(idle.as_millis() as u64).ok()?;
+        let mut config = TransportConfig::default();
+        config.keep_alive_interval(Some(keepalive));
+        config.max_idle_timeout(Some(millis.into()));
+        Some(Arc::new(config))
     }
 }
 
@@ -179,6 +216,7 @@ pub struct Streams {
     addr: NodeAddr,
     alpn: Vec<u8>,
     plan: Plan,
+    transport: Option<Arc<TransportConfig>>,
     members: Mutex<Vec<Arc<Member>>>,
     growing: Mutex<()>,
 }
@@ -190,6 +228,7 @@ impl Streams {
             addr,
             alpn,
             plan,
+            transport: plan.transport_config(),
             members: Mutex::new(Vec::with_capacity(plan.connections)),
             growing: Mutex::new(()),
         };
@@ -238,7 +277,15 @@ impl Streams {
     }
 
     async fn dial(&self) -> Result<Arc<Member>> {
-        let connection = self.endpoint.connect(self.addr.clone(), &self.alpn).await?;
+        let mut options = ConnectOptions::new();
+        if let Some(transport) = &self.transport {
+            options = options.with_transport_config(transport.clone());
+        }
+        let connection = self
+            .endpoint
+            .connect_with_opts(self.addr.clone(), &self.alpn, options)
+            .await?
+            .await?;
         let member = Member::new(connection, self.plan);
         self.members.lock().await.push(member.clone());
         Ok(member)
@@ -507,10 +554,36 @@ mod tests {
 
     #[test]
     fn plan_needs_a_pool_and_at_least_one_stream() {
-        let plan = Plan::new(2, 0, 1024).expect("pool enabled");
+        let plan = Plan::new(2, 0, 1024, None).expect("pool enabled");
         assert_eq!(plan.streams, 1);
         assert_eq!(plan.connections, 2);
-        assert!(Plan::new(0, 50, 1024).is_none());
+        assert!(Plan::new(0, 50, 1024, None).is_none());
+    }
+
+    #[test]
+    fn pool_keepalive_is_clamped_and_optional() {
+        let plan = |keepalive| Plan::new(2, 10, 1024, keepalive).unwrap();
+        assert_eq!(plan(None).keepalive, None);
+        assert_eq!(
+            plan(Some(Duration::from_secs(1))).keepalive,
+            Some(MIN_POOL_KEEPALIVE)
+        );
+        assert_eq!(
+            plan(Some(Duration::from_secs(3))).keepalive,
+            Some(Duration::from_secs(3))
+        );
+    }
+
+    #[test]
+    fn pool_transport_config_follows_keepalive() {
+        assert!(Plan::new(1, 1, 1024, None)
+            .unwrap()
+            .transport_config()
+            .is_none());
+        assert!(Plan::new(1, 1, 1024, Some(Duration::from_secs(3)))
+            .unwrap()
+            .transport_config()
+            .is_some());
     }
 
     #[test]

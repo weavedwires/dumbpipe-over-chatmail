@@ -39,6 +39,7 @@ const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: u64 = 120;
 const DEFAULT_MUX_CONNECTIONS: usize = 4;
 const DEFAULT_MUX_STREAMS: usize = 50;
+const DEFAULT_KEEPALIVE: u64 = 3;
 const DEFAULT_BULK_THRESHOLD: u64 = 4 * 1024 * 1024;
 const DEFAULT_FAST_BYTES: u64 = 64 * 1024;
 const DEFAULT_FAST_MS: u64 = 1_000;
@@ -362,6 +363,12 @@ pub struct MuxArgs {
     /// request traffic.
     #[clap(long = "fast-mark", default_value_t = DEFAULT_FAST_MARK, value_name = "STREAMS")]
     pub fast_mark: usize,
+
+    /// Keepalive interval for pooled connections, in seconds. A peer that
+    /// restarts without saying goodbye is dropped after three missed pings, so
+    /// recovery takes seconds instead of the QUIC idle timeout. 0 disables it.
+    #[clap(long = "keepalive", default_value_t = DEFAULT_KEEPALIVE, value_name = "SECS")]
+    pub keepalive: u64,
 }
 
 impl MuxArgs {
@@ -373,6 +380,7 @@ impl MuxArgs {
             self.fast_bytes,
             self.fast_after_ms,
             self.fast_mark,
+            (self.keepalive > 0).then(|| Duration::from_secs(self.keepalive)),
         )
     }
 }
@@ -1674,6 +1682,29 @@ mod tests {
     fn test_parse_alpn() {
         assert_eq!(parse_alpn("utf8:foo").unwrap(), b"foo");
         assert_eq!(parse_alpn("666f6f").unwrap(), b"foo");
+    }
+
+    #[test]
+    fn keepalive_defaults_to_three_and_zero_disables() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        let secret = SecretKey::generate(rand::rngs::OsRng);
+        let ticket = NodeTicket::new(NodeAddr::new(secret.public())).to_string();
+        let keepalive = |extra: &[&str]| {
+            let mut line = vec!["dumbpipe", "connect-tcp", "--addr", "127.0.0.1:1"];
+            line.extend_from_slice(extra);
+            line.push(&ticket);
+            let Commands::ConnectTcp(args) = Args::try_parse_from(line).unwrap().command else {
+                panic!("not connect-tcp");
+            };
+            args.mux.plan().unwrap().keepalive
+        };
+        assert_eq!(keepalive(&[]), Some(Duration::from_secs(3)));
+        assert_eq!(keepalive(&["--keepalive", "0"]), None);
+        assert_eq!(
+            keepalive(&["--keepalive", "7"]),
+            Some(Duration::from_secs(7))
+        );
     }
 
     #[test]
