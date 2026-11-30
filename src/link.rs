@@ -10,11 +10,15 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
 use iroh::{
-    endpoint::{Connection as QuicConnection, Incoming, RecvStream, SendStream},
+    endpoint::{
+        ConnectOptions, Connection as QuicConnection, Incoming, RecvStream, SendStream,
+        TransportConfig, VarInt,
+    },
     Endpoint, NodeAddr,
 };
 use tokio::sync::Mutex;
@@ -24,20 +28,41 @@ const ADDRESS_V6: u8 = 6;
 const HEADER_LEN_V4: usize = 1 + 4 + 2;
 const HEADER_LEN_V6: usize = 1 + 16 + 2;
 
+/// Pings keep a pooled connection alive and make a dead one noticeable.
+const POOL_KEEP_ALIVE: Duration = Duration::from_secs(1);
+/// Shortest idle timeout a pool accepts: a few missed keep-alives.
+const MIN_POOL_IDLE: Duration = Duration::from_secs(3);
+
 /// How many real connections to keep and how many virtual ones each may carry.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
     pub connections: usize,
     pub streams: usize,
+    /// How long a pooled connection may hear nothing from the peer before it is
+    /// dropped. `None` keeps the endpoint default.
+    pub idle_timeout: Option<Duration>,
 }
 
 impl Plan {
     /// `None` when the pool is disabled and every forwarded connection dials its own.
-    pub fn new(connections: usize, streams: usize) -> Option<Self> {
+    pub fn new(connections: usize, streams: usize, idle_timeout: Option<Duration>) -> Option<Self> {
         (connections > 0).then(|| Self {
             connections,
             streams: streams.max(1),
+            idle_timeout: idle_timeout.map(|idle| idle.max(MIN_POOL_IDLE)),
         })
+    }
+
+    /// QUIC settings for pooled connections. A peer that restarted never sends
+    /// CONNECTION_CLOSE, so the idle timeout is the only thing that ends the
+    /// connection, and streams opened on it hang until then.
+    fn transport_config(&self) -> Option<Arc<TransportConfig>> {
+        let idle = self.idle_timeout?;
+        let millis = VarInt::from_u64(idle.as_millis() as u64).ok()?;
+        let mut config = TransportConfig::default();
+        config.keep_alive_interval(Some(POOL_KEEP_ALIVE));
+        config.max_idle_timeout(Some(millis.into()));
+        Some(Arc::new(config))
     }
 }
 
@@ -85,6 +110,7 @@ pub struct Streams {
     alpn: Vec<u8>,
     starting: usize,
     limit: usize,
+    transport: Option<Arc<TransportConfig>>,
     members: Mutex<Vec<Arc<Member>>>,
     growing: Mutex<()>,
 }
@@ -97,6 +123,7 @@ impl Streams {
             alpn,
             starting: plan.connections,
             limit: plan.streams,
+            transport: plan.transport_config(),
             members: Mutex::new(Vec::with_capacity(plan.connections)),
             growing: Mutex::new(()),
         };
@@ -145,7 +172,15 @@ impl Streams {
     }
 
     async fn dial(&self) -> Result<Arc<Member>> {
-        let connection = self.endpoint.connect(self.addr.clone(), &self.alpn).await?;
+        let mut options = ConnectOptions::new();
+        if let Some(transport) = &self.transport {
+            options = options.with_transport_config(transport.clone());
+        }
+        let connection = self
+            .endpoint
+            .connect_with_opts(self.addr.clone(), &self.alpn, options)
+            .await?
+            .await?;
         let member = Member::new(connection);
         self.members.lock().await.push(member.clone());
         Ok(member)
@@ -388,6 +423,30 @@ impl Datagrams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_clamps_pool_idle_timeout() {
+        let plan = |idle| Plan::new(2, 10, idle).unwrap();
+        assert_eq!(plan(None).idle_timeout, None);
+        assert_eq!(
+            plan(Some(Duration::from_secs(1))).idle_timeout,
+            Some(MIN_POOL_IDLE)
+        );
+        assert_eq!(
+            plan(Some(Duration::from_secs(10))).idle_timeout,
+            Some(Duration::from_secs(10))
+        );
+        assert!(Plan::new(0, 10, Some(Duration::from_secs(10))).is_none());
+    }
+
+    #[test]
+    fn pool_transport_config_only_when_idle_timeout_is_set() {
+        assert!(Plan::new(1, 1, None).unwrap().transport_config().is_none());
+        assert!(Plan::new(1, 1, Some(Duration::from_secs(5)))
+            .unwrap()
+            .transport_config()
+            .is_some());
+    }
 
     #[test]
     fn datagram_frame_roundtrips_v4() {
