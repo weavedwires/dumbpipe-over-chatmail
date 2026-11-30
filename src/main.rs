@@ -39,6 +39,7 @@ const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: u64 = 120;
 const DEFAULT_MUX_CONNECTIONS: usize = 4;
 const DEFAULT_MUX_STREAMS: usize = 50;
+const DEFAULT_MUX_IDLE_TIMEOUT: u64 = 10;
 const DEFAULT_UDP_PEER_TTL: u64 = 60;
 
 /// Name of the file, in the directory where the program is run, used to
@@ -338,11 +339,20 @@ pub struct MuxArgs {
     /// the same time before another real connection is spawned.
     #[clap(long = "mux-streams", default_value_t = DEFAULT_MUX_STREAMS, value_name = "STREAMS")]
     pub streams: usize,
+
+    /// Seconds without anything from the peer before a multiplexed connection is
+    /// dropped and redialed. Pings are sent every second, so this is how long
+    /// streams hang after the peer restarts without saying goodbye. At least 3;
+    /// 0 keeps the QUIC default (30 s).
+    #[clap(long = "mux-idle-timeout", default_value_t = DEFAULT_MUX_IDLE_TIMEOUT, value_name = "SECS")]
+    pub pool_idle_timeout: u64,
 }
 
 impl MuxArgs {
     fn plan(&self) -> Option<Plan> {
-        Plan::new(self.connections, self.streams)
+        let idle =
+            (self.pool_idle_timeout > 0).then(|| Duration::from_secs(self.pool_idle_timeout));
+        Plan::new(self.connections, self.streams, idle)
     }
 }
 
@@ -1603,6 +1613,33 @@ mod tests {
     fn test_parse_alpn() {
         assert_eq!(parse_alpn("utf8:foo").unwrap(), b"foo");
         assert_eq!(parse_alpn("666f6f").unwrap(), b"foo");
+    }
+
+    #[test]
+    fn command_line_definition_is_valid() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+    }
+
+    #[test]
+    fn mux_idle_timeout_defaults_and_zero_disables() {
+        let secret = SecretKey::generate(rand::rngs::OsRng);
+        let ticket = NodeTicket::new(NodeAddr::new(secret.public())).to_string();
+        let plan = |extra: &[&str]| {
+            let mut line = vec!["dumbpipe", "connect-tcp", "--addr", "127.0.0.1:1"];
+            line.extend_from_slice(extra);
+            line.push(&ticket);
+            let Commands::ConnectTcp(args) = Args::try_parse_from(line).unwrap().command else {
+                panic!("not connect-tcp");
+            };
+            args.mux.plan().unwrap().idle_timeout
+        };
+        assert_eq!(plan(&[]), Some(Duration::from_secs(10)));
+        assert_eq!(plan(&["--mux-idle-timeout", "0"]), None);
+        assert_eq!(
+            plan(&["--mux-idle-timeout", "5"]),
+            Some(Duration::from_secs(5))
+        );
     }
 
     #[test]
