@@ -364,9 +364,10 @@ pub struct MuxArgs {
     #[clap(long = "fast-mark", default_value_t = DEFAULT_FAST_MARK, value_name = "STREAMS")]
     pub fast_mark: usize,
 
-    /// Keepalive interval for pooled connections, in seconds. A peer that
-    /// restarts without saying goodbye is dropped after three missed pings, so
-    /// recovery takes seconds instead of the QUIC idle timeout. 0 disables it.
+    /// Seconds of silence after which a pooled connection is dropped: the tunnel
+    /// pings that often and the same interval is the deadline, so a peer that
+    /// restarts without saying goodbye is noticed in seconds instead of the QUIC
+    /// idle timeout. 0 disables it.
     #[clap(long = "keepalive", default_value_t = DEFAULT_KEEPALIVE, value_name = "SECS")]
     pub keepalive: u64,
 }

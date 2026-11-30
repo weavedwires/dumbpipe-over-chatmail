@@ -96,11 +96,12 @@ impl Plan {
     }
 
     /// QUIC settings for pooled connections. A peer that restarts never sends
-    /// CONNECTION_CLOSE, so pings plus a short idle timeout are the only thing
-    /// that ends the dead connection instead of hanging every new stream on it.
+    /// CONNECTION_CLOSE, so the keepalive interval doubles as the deadline: one
+    /// silent interval and the connection is dropped instead of hanging every
+    /// new stream on it.
     fn transport_config(&self) -> Option<Arc<TransportConfig>> {
         let keepalive = self.keepalive?;
-        let idle = keepalive * 3;
+        let idle = keepalive;
         let millis = VarInt::from_u64(idle.as_millis() as u64).ok()?;
         let mut config = TransportConfig::default();
         config.keep_alive_interval(Some(keepalive));
