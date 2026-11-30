@@ -39,7 +39,6 @@ const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_IDLE_TIMEOUT: u64 = 120;
 const DEFAULT_MUX_CONNECTIONS: usize = 4;
 const DEFAULT_MUX_STREAMS: usize = 50;
-const DEFAULT_MUX_MAX: usize = 8;
 const DEFAULT_BULK_THRESHOLD: u64 = 4 * 1024 * 1024;
 const DEFAULT_FAST_BYTES: u64 = 64 * 1024;
 const DEFAULT_FAST_MS: u64 = 1_000;
@@ -350,10 +349,6 @@ pub struct MuxArgs {
     #[clap(long = "bulk-threshold", default_value_t = DEFAULT_BULK_THRESHOLD, value_name = "BYTES")]
     pub bulk_threshold: u64,
 
-    /// Upper bound on real connections the pool may grow to.
-    #[clap(long = "mux-max", default_value_t = DEFAULT_MUX_MAX, value_name = "CONNS")]
-    pub max_connections: usize,
-
     /// A stream no larger than this and no longer than `--fast-ms` counts as a
     /// quiet request, and its connection is kept for request traffic.
     #[clap(long = "fast-bytes", default_value_t = DEFAULT_FAST_BYTES, value_name = "BYTES")]
@@ -375,7 +370,6 @@ impl MuxArgs {
             self.connections,
             self.streams,
             self.bulk_threshold,
-            self.max_connections,
             self.fast_bytes,
             self.fast_after_ms,
             self.fast_mark,

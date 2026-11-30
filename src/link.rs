@@ -42,7 +42,6 @@ pub struct Plan {
     pub connections: usize,
     pub streams: usize,
     pub bulk_threshold: u64,
-    pub max_connections: usize,
     pub fast_bytes: u64,
     pub fast_after_ms: u64,
     pub fast_mark: usize,
@@ -50,28 +49,14 @@ pub struct Plan {
 
 impl Plan {
     /// `None` when the pool is disabled and every forwarded connection dials its own.
-    pub fn new(
-        connections: usize,
-        streams: usize,
-        bulk_threshold: u64,
-        max_connections: usize,
-    ) -> Option<Self> {
-        Self::with_profiles(
-            connections,
-            streams,
-            bulk_threshold,
-            max_connections,
-            64 * 1024,
-            1_000,
-            8,
-        )
+    pub fn new(connections: usize, streams: usize, bulk_threshold: u64) -> Option<Self> {
+        Self::with_profiles(connections, streams, bulk_threshold, 64 * 1024, 1_000, 8)
     }
 
     pub fn with_profiles(
         connections: usize,
         streams: usize,
         bulk_threshold: u64,
-        max_connections: usize,
         fast_bytes: u64,
         fast_after_ms: u64,
         fast_mark: usize,
@@ -80,7 +65,6 @@ impl Plan {
             connections,
             streams: streams.max(1),
             bulk_threshold,
-            max_connections: max_connections.max(connections).max(1),
             fast_bytes,
             fast_after_ms,
             fast_mark: fast_mark.max(1),
@@ -242,25 +226,13 @@ impl Streams {
                 continue;
             }
             let size = self.members.lock().await.len();
-            if size < self.plan.max_connections {
-                tracing::info!(
-                    "no free connection among {size} of {} streams (pool started at {}), spawning another",
-                    self.plan.streams,
-                    self.plan.connections
-                );
-                let member = self.dial().await?;
-                drop(growing);
-                return member.open().await;
-            }
-            drop(growing);
-            tracing::warn!(
-                "all {} connections are busy, opening on the least loaded one",
-                size
+            tracing::info!(
+                "no free connection among {size} of {} streams (pool started at {}), spawning another",
+                self.plan.streams,
+                self.plan.connections
             );
-            let member = self
-                .least_loaded()
-                .await
-                .context("pool lost every connection")?;
+            let member = self.dial().await?;
+            drop(growing);
             return member.open().await;
         }
     }
@@ -304,15 +276,6 @@ impl Streams {
         has_room(preferred)
             .or_else(|| has_room(Profile::Fast))
             .or_else(|| has_room(Profile::Bulk))
-    }
-
-    async fn least_loaded(&self) -> Option<Arc<Member>> {
-        self.members
-            .lock()
-            .await
-            .iter()
-            .min_by_key(|member| member.load())
-            .cloned()
     }
 
     async fn evict(&self, dead: &Arc<Member>) {
@@ -543,13 +506,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plan_clamps_max_connections() {
-        let plan = Plan::new(4, 50, 1024, 2).expect("pool enabled");
-        assert_eq!(plan.max_connections, 4);
-        let plan = Plan::new(2, 0, 1024, 9).expect("pool enabled");
-        assert_eq!(plan.max_connections, 9);
+    fn plan_needs_a_pool_and_at_least_one_stream() {
+        let plan = Plan::new(2, 0, 1024).expect("pool enabled");
         assert_eq!(plan.streams, 1);
-        assert!(Plan::new(0, 50, 1024, 9).is_none());
+        assert_eq!(plan.connections, 2);
+        assert!(Plan::new(0, 50, 1024).is_none());
     }
 
     #[test]
