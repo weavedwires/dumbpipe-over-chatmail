@@ -430,13 +430,19 @@ pub struct ConnectUdpArgs {
 
 #[derive(Parser, Debug)]
 pub struct ListenNetArgs {
-    /// Host and port that tcp channels are forwarded to.
-    #[clap(long = "tcp-host")]
-    pub tcp_host: String,
+    /// Host and port that both tcp channels and datagrams are forwarded to.
+    ///
+    /// TCP and UDP are separate port spaces, so one address covers both.
+    #[clap(long)]
+    pub host: Option<String>,
 
-    /// Host and port that datagrams are forwarded to.
-    #[clap(long = "udp-host")]
-    pub udp_host: String,
+    /// Host and port that tcp channels are forwarded to. Use with --udp-host.
+    #[clap(long = "tcp-host", conflicts_with = "host", requires = "udp_host")]
+    pub tcp_host: Option<String>,
+
+    /// Host and port that datagrams are forwarded to. Use with --tcp-host.
+    #[clap(long = "udp-host", conflicts_with = "host", requires = "tcp_host")]
+    pub udp_host: Option<String>,
 
     /// Seconds of silence after which a client peer's local UDP socket is closed.
     #[clap(long = "peer-ttl", default_value_t = DEFAULT_UDP_PEER_TTL, value_name = "SECS")]
@@ -446,17 +452,32 @@ pub struct ListenNetArgs {
     pub common: CommonArgs,
 }
 
+impl ListenNetArgs {
+    fn addresses(&self) -> Result<(String, String)> {
+        match (&self.host, &self.tcp_host, &self.udp_host) {
+            (Some(host), None, None) => Ok((host.clone(), host.clone())),
+            (None, Some(tcp), Some(udp)) => Ok((tcp.clone(), udp.clone())),
+            _ => bail!("use --host, or both --tcp-host and --udp-host"),
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 pub struct ConnectNetArgs {
-    /// The addresses to listen on for incoming tcp connections.
+    /// Address to listen on for both tcp connections and udp datagrams.
     ///
+    /// TCP and UDP are separate port spaces, so one number covers both.
     /// To listen on all network interfaces, use 0.0.0.0:12345
-    #[clap(long = "tcp-addr")]
-    pub tcp_addr: String,
+    #[clap(long)]
+    pub addr: Option<String>,
 
-    /// The addresses to listen on for incoming udp datagrams.
-    #[clap(long = "udp-addr")]
-    pub udp_addr: String,
+    /// The addresses to listen on for incoming tcp connections. Use with --udp-addr.
+    #[clap(long = "tcp-addr", conflicts_with = "addr", requires = "udp_addr")]
+    pub tcp_addr: Option<String>,
+
+    /// The addresses to listen on for incoming udp datagrams. Use with --tcp-addr.
+    #[clap(long = "udp-addr", conflicts_with = "addr", requires = "tcp_addr")]
+    pub udp_addr: Option<String>,
 
     /// The endpoint to connect to
     pub ticket: NodeTicket,
@@ -466,6 +487,16 @@ pub struct ConnectNetArgs {
 
     #[clap(flatten)]
     pub common: CommonArgs,
+}
+
+impl ConnectNetArgs {
+    fn addresses(&self) -> Result<(String, String)> {
+        match (&self.addr, &self.tcp_addr, &self.udp_addr) {
+            (Some(addr), None, None) => Ok((addr.clone(), addr.clone())),
+            (None, Some(tcp), Some(udp)) => Ok((tcp.clone(), udp.clone())),
+            _ => bail!("use --addr, or both --tcp-addr and --udp-addr"),
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -1731,15 +1762,14 @@ async fn connect_udp(args: ConnectUdpArgs) -> Result<()> {
 
 /// Forward TCP and UDP to one peer: same endpoint, same ticket, same pool.
 async fn connect_net(args: ConnectNetArgs) -> Result<()> {
-    let tcp_addrs = args
-        .tcp_addr
+    let (tcp_host, udp_host) = args.addresses()?;
+    let tcp_addrs = tcp_host
         .to_socket_addrs()
-        .with_context(|| format!("invalid tcp host string {}", args.tcp_addr))?
+        .with_context(|| format!("invalid tcp host string {tcp_host}"))?
         .collect::<Vec<_>>();
-    let udp_addrs = args
-        .udp_addr
+    let udp_addrs = udp_host
         .to_socket_addrs()
-        .with_context(|| format!("invalid udp host string {}", args.udp_addr))?
+        .with_context(|| format!("invalid udp host string {udp_host}"))?
         .collect::<Vec<_>>();
     let secret_key = get_or_create_secret()?;
     let alpn = args.common.alpn()?;
@@ -1764,7 +1794,7 @@ async fn connect_net(args: ConnectNetArgs) -> Result<()> {
         }
     }
     if listeners.is_empty() {
-        bail!("no tcp address bound for {}", args.tcp_addr);
+        bail!("no tcp address bound for {tcp_host}");
     }
     eprintln!(
         "TCP listening on {}",
@@ -1913,13 +1943,14 @@ async fn forward_local_datagrams(link: Datagrams, socket: Arc<tokio::net::UdpSoc
 
 /// Listen on one endpoint and forward TCP and datagrams at once.
 async fn listen_net(args: ListenNetArgs) -> Result<()> {
-    let tcp_addrs = match args.tcp_host.to_socket_addrs() {
+    let (tcp_host, udp_host) = args.addresses()?;
+    let tcp_addrs = match tcp_host.to_socket_addrs() {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
-        Err(e) => bail!("invalid tcp host string {}: {}", args.tcp_host, e),
+        Err(e) => bail!("invalid tcp host string {tcp_host}: {e}"),
     };
-    let udp_addrs = match args.udp_host.to_socket_addrs() {
+    let udp_addrs = match udp_host.to_socket_addrs() {
         Ok(addrs) => addrs.collect::<Vec<_>>(),
-        Err(e) => bail!("invalid udp host string {}: {}", args.udp_host, e),
+        Err(e) => bail!("invalid udp host string {udp_host}: {e}"),
     };
     let secret_key = get_or_create_secret()?;
     let endpoint = create_endpoint(secret_key, &args.common, vec![args.common.alpn()?]).await?;
@@ -1928,16 +1959,13 @@ async fn listen_net(args: ListenNetArgs) -> Result<()> {
     let short = create_short_ticket(&addr);
     let ticket = NodeTicket::new(addr);
 
-    eprintln!(
-        "Forwarding tcp to '{}' and datagrams to '{}'.",
-        args.tcp_host, args.udp_host
-    );
+    eprintln!("Forwarding tcp and datagrams to '{tcp_host}'.");
     eprintln!("To connect, use e.g.:");
-    eprintln!("dumbpipe connect-net --tcp-addr 127.0.0.1:1080 --udp-addr 127.0.0.1:1080 {ticket}");
+    eprintln!("dumbpipe connect-net --addr 127.0.0.1:1080 {ticket}");
     if args.common.verbose > 0 {
         eprintln!(
             "or:
-dumbpipe connect-net --tcp-addr 127.0.0.1:1080 --udp-addr 127.0.0.1:1080 {short}"
+dumbpipe connect-net --addr 127.0.0.1:1080 {short}"
         );
     }
 
@@ -2012,11 +2040,28 @@ mod tests {
     }
 
     #[test]
-    fn net_takes_tcp_and_udp_addresses() {
+    fn net_takes_one_address_or_two() {
         use clap::CommandFactory;
         Args::command().debug_assert();
         let secret = SecretKey::generate(rand::rngs::OsRng);
         let ticket = NodeTicket::new(NodeAddr::new(secret.public())).to_string();
+
+        let parsed = Args::try_parse_from([
+            "dumbpipe",
+            "connect-net",
+            "--addr",
+            "127.0.0.1:1085",
+            &ticket,
+        ])
+        .unwrap();
+        let Commands::ConnectNet(args) = parsed.command else {
+            panic!("not connect-net");
+        };
+        assert_eq!(
+            args.addresses().unwrap(),
+            ("127.0.0.1:1085".into(), "127.0.0.1:1085".into())
+        );
+
         let parsed = Args::try_parse_from([
             "dumbpipe",
             "connect-net",
@@ -2030,8 +2075,35 @@ mod tests {
         let Commands::ConnectNet(args) = parsed.command else {
             panic!("not connect-net");
         };
-        assert_eq!(args.tcp_addr, "127.0.0.1:1");
-        assert_eq!(args.udp_addr, "127.0.0.1:2");
+        assert_eq!(
+            args.addresses().unwrap(),
+            ("127.0.0.1:1".into(), "127.0.0.1:2".into())
+        );
+
+        assert!(
+            Args::try_parse_from([
+                "dumbpipe",
+                "connect-net",
+                "--tcp-addr",
+                "127.0.0.1:1",
+                &ticket
+            ])
+            .is_err(),
+            "a lone --tcp-addr is rejected"
+        );
+        assert!(
+            Args::try_parse_from([
+                "dumbpipe",
+                "connect-net",
+                "--addr",
+                "127.0.0.1:3",
+                "--tcp-addr",
+                "127.0.0.1:1",
+                &ticket,
+            ])
+            .is_err(),
+            "--addr and --tcp-addr are mutually exclusive"
+        );
     }
 
     #[test]
