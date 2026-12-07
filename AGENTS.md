@@ -4,7 +4,10 @@ Single-crate Rust CLI (`dumbpipe`) that pipes data over iroh (QUIC + hole punchi
 
 ## Layout & architecture
 
-- `src/main.rs` holds the entire CLI: `listen`/`connect` (stdio), `listen-tcp`/`connect-tcp`, `listen-unix`/`connect-unix`, `generate-ticket`. ~950 lines — put subcommand logic here.
+- `src/main.rs` holds the CLI: `listen`/`connect` (stdio), `listen-tcp`/`connect-tcp`, `listen-udp`/`connect-udp`, `listen-net`/`connect-net`, `listen-unix`/`connect-unix`, `generate-ticket`. Put subcommand logic here.
+- `src/link.rs` is the transport both sides share: `Plan` (how many QUIC connections and virtual streams), `Streams` (dialing pool), `Server` (accepting side), `Datagrams` (unreliable payloads addressed by peer). Do not reimplement framing, pool or peer bookkeeping in `main.rs`.
+- UDP framing: every outgoing payload is a `DatagramFrame` (peer address + payload) in one QUIC datagram — no length prefix, no fragmentation, no retransmission. A payload larger than `payload_limit(peer)` is dropped, and `Datagrams::send` returns `false` rather than blocking; that is the contract, not a bug to paper over with a queue.
+- `listen-net`/`connect-net` serve one accept loop per endpoint on purpose: a connection may carry streams, datagrams or both. Two `endpoint.accept()` loops (one for `Server::serve`, one for `Datagrams::serve`) race for the same incoming connection and silently drop whichever channel loses — use `Datagrams::from_connection` on a connection you already accepted instead.
 - `src/lib.rs` exposes only the wire protocol: `ALPN = b"DUMBPIPEV0"`, `HANDSHAKE = b"hello"`, and re-exports `iroh_base::ticket::NodeTicket`. Bump these carefully — they affect all iroh integrations.
 - Handshake protocol: the connect side always writes the 5-byte `HANDSHAKE` first; the listen side reads and validates it. `--custom-alpn` disables the handshake entirely on both sides (see `is_custom_alpn()` in main.rs). ALPN parsing: `utf8:<text>` or hex (main.rs `parse_alpn`).
 - iroh is pinned to `0.35` (TLS provider is `ring`, not aws-lc). This repo tracks iroh releases closely — expect API breakages on iroh upgrades.

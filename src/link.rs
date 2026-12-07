@@ -480,6 +480,13 @@ impl Datagrams {
         Ok(Self { connection })
     }
 
+    /// Wraps an already accepted connection, so one connection can carry both
+    /// streams and datagrams.
+    pub fn from_connection(connection: QuicConnection) -> Result<Self> {
+        Self::require_support(&connection)?;
+        Ok(Self { connection })
+    }
+
     /// Hands every incoming datagram connection to `handle`.
     pub async fn serve<F, Fut>(endpoint: &Endpoint, handle: F) -> Result<()>
     where
