@@ -50,7 +50,7 @@ const DEFAULT_UDP_PEER_TTL: u64 = 60;
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-#[cfg(all(unix, not(feature = "dhat-heap")))]
+#[cfg(all(unix, feature = "jemalloc", not(feature = "dhat-heap")))]
 #[global_allocator]
 static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
@@ -61,7 +61,7 @@ static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// Note: `strip = true` in the release profile removes this symbol from the
 /// binary, so jemalloc never sees it. With a stripped build the same setting
 /// has to come from the environment: `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`.
-#[cfg(all(unix, not(feature = "dhat-heap")))]
+#[cfg(all(unix, feature = "jemalloc", not(feature = "dhat-heap")))]
 #[allow(non_upper_case_globals)]
 #[export_name = "_rjem_malloc_conf"]
 #[used]
