@@ -15,6 +15,10 @@ rust-version = "1.91"
 
 [dependencies]
 anyhow = "1.0"
+dhat = { version = "0.3", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+tikv-jemallocator = { version = "0.6", optional = true }
 clap = { version = "4.4.10", features = ["derive", "env"] }
 data-encoding = "2.9.0"
 hex = "0.4.3"
@@ -38,6 +42,11 @@ duct = "1.1.1"
 nix = { version = "0.31", features = ["signal", "process"] }
 rand = "0.8"
 tempfile = "3.8"
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+dhat-heap = ["dep:dhat"]
 
 [profile.release]
 panic = "abort"

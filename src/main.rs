@@ -15,7 +15,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use dumbpipe::{
-    link::{Datagrams, Lease, Plan, Server, Streams},
+    link::{ConnectionWatchdog, Datagrams, Lease, Plan, Server, Streams},
     NodeTicket,
 };
 use iroh::{
@@ -36,15 +36,50 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const COPY_BUF_SIZE: usize = 16 * 1024;
 const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_IDLE_TIMEOUT: u64 = 120;
+const DEFAULT_IDLE_TIMEOUT: u64 = 30;
 const DEFAULT_MUX_CONNECTIONS: usize = 4;
 const DEFAULT_MUX_STREAMS: usize = 50;
-const DEFAULT_KEEPALIVE: u64 = 3;
+const DEFAULT_KEEPALIVE: u64 = 10;
 const DEFAULT_BULK_THRESHOLD: u64 = 4 * 1024 * 1024;
 const DEFAULT_FAST_BYTES: u64 = 64 * 1024;
 const DEFAULT_FAST_MS: u64 = 1_000;
 const DEFAULT_FAST_MARK: usize = 8;
 const DEFAULT_UDP_PEER_TTL: u64 = 60;
+
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+#[cfg(all(unix, feature = "jemalloc", not(feature = "dhat-heap")))]
+#[global_allocator]
+static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Return freed pages to the kernel at once. Default jemalloc keeps them dirty
+/// for a while, which on a 2 GiB box with thousands of short-lived connections
+/// looks exactly like a leak in RSS.
+///
+/// Note: `strip = true` in the release profile removes this symbol from the
+/// binary, so jemalloc never sees it. With a stripped build the same setting
+/// has to come from the environment: `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`.
+#[cfg(all(unix, feature = "jemalloc", not(feature = "dhat-heap")))]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+#[used]
+pub static malloc_conf: Option<&'static std::ffi::c_char> = {
+    union U {
+        bytes: &'static u8,
+        ptr: &'static std::ffi::c_char,
+    }
+    Some(unsafe {
+        U {
+            bytes: &b"dirty_decay_ms:0,muzzy_decay_ms:0\0"[0],
+        }
+        .ptr
+    })
+};
+
+/// Seconds of silence after which the accepting side closes a QUIC connection.
+const DEFAULT_CONN_IDLE: u64 = 30;
 
 /// Name of the file, in the directory where the program is run, used to
 /// persist the secret key for reuse across invocations.
@@ -283,6 +318,12 @@ pub struct CommonArgs {
 
     #[clap(long, default_value_t = DEFAULT_IDLE_TIMEOUT, value_name = "SECS")]
     pub idle_timeout: u64,
+
+    /// Close a connection that has been silent for this many seconds. `0` keeps
+    /// the transport default, which lets a dead peer hold its state until the
+    /// QUIC idle timeout expires.
+    #[clap(long, default_value_t = DEFAULT_CONN_IDLE, value_name = "SECS")]
+    pub conn_idle: u64,
 }
 
 impl CommonArgs {
@@ -299,6 +340,10 @@ impl CommonArgs {
 
     fn idle_timeout(&self) -> Option<Duration> {
         (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout))
+    }
+
+    fn conn_idle(&self) -> Option<Duration> {
+        (self.conn_idle > 0).then(|| Duration::from_secs(self.conn_idle))
     }
 }
 
@@ -1270,8 +1315,9 @@ dumbpipe connect-tcp {short}"
 
     let handshake = !args.common.is_custom_alpn();
     let idle = args.common.idle_timeout();
+    let conn_idle = args.common.conn_idle();
     let shutdown = shutdown_token();
-    let serving = Server::serve(&endpoint, move |s, r| {
+    let serving = Server::serve(&endpoint, conn_idle, move |s, r| {
         let addrs = addrs.clone();
         async move {
             if let Err(cause) = forward_endpoint_stream(s, r, addrs, handshake, idle).await {
@@ -1367,8 +1413,9 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
 
     let handshake = !args.common.is_custom_alpn();
     let idle = args.common.idle_timeout();
+    let conn_idle = args.common.conn_idle();
     let shutdown = shutdown_token();
-    let serving = Server::serve(&endpoint, move |s, r| {
+    let serving = Server::serve(&endpoint, conn_idle, move |s, r| {
         let socket_path = socket_path.clone();
         async move {
             if let Err(cause) = forward_unix_stream(s, r, socket_path, handshake, idle).await {
@@ -1553,6 +1600,19 @@ async fn save_ticket() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(feature = "dhat-heap")]
+    let _profiler = dhat::Profiler::builder()
+        .file_name("/tmp/dpt/dhat-dumbpipe.json")
+        .trim_backtraces(None)
+        .build();
+    #[cfg(feature = "dhat-heap")]
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let s = dhat::HeapStats::get();
+            println!("HEAP total_bytes={} curr_bytes={} curr_blocks={}", s.total_bytes, s.curr_bytes, s.curr_blocks);
+        }
+    });
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1629,18 +1689,27 @@ dumbpipe connect-udp --addr 0.0.0.0:0 {short}"
 /// One local UDP socket per client peer, because replies from the backend can
 /// only be told apart by the port they arrive on. The socket is thin state: no
 /// stream, no connection, and it is reaped after `ttl` of silence.
+/// A client peer's local UDP socket and the task draining replies from it.
+struct DatagramPeer {
+    socket: Arc<tokio::net::UdpSocket>,
+    task: tokio::task::AbortHandle,
+}
+
 async fn serve_datagram_peers(
     link: Datagrams,
     backend: Vec<SocketAddr>,
     ttl: Duration,
 ) -> Result<()> {
-    type Peers = Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>;
+    type Peers = Arc<tokio::sync::Mutex<HashMap<SocketAddr, DatagramPeer>>>;
     let peers: Peers = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    loop {
-        let frame = link.recv().await?;
+    let result = loop {
+        let frame = match link.recv().await {
+            Ok(frame) => frame,
+            Err(cause) => break Err(cause),
+        };
         let existing = {
             let peers = peers.lock().await;
-            peers.get(&frame.peer).cloned()
+            peers.get(&frame.peer).map(|peer| peer.socket.clone())
         };
         let socket = match existing {
             Some(socket) => socket,
@@ -1659,13 +1728,19 @@ async fn serve_datagram_peers(
                     frame.peer,
                     socket.local_addr()
                 );
-                peers.lock().await.insert(frame.peer, socket.clone());
-                spawn_datagram_replies(
+                let task = spawn_datagram_replies(
                     link.clone(),
                     frame.peer,
                     socket.clone(),
                     peers.clone(),
                     ttl,
+                );
+                peers.lock().await.insert(
+                    frame.peer,
+                    DatagramPeer {
+                        socket: socket.clone(),
+                        task,
+                    },
                 );
                 socket
             }
@@ -1679,17 +1754,24 @@ async fn serve_datagram_peers(
                 frame.peer
             );
         }
+    };
+    // Nothing may outlive the connection: abort every reply task instead of
+    // letting them hold their sockets and buffers until the peer TTL expires.
+    let drained: Vec<DatagramPeer> = peers.lock().await.drain().map(|(_, peer)| peer).collect();
+    for peer in drained {
+        peer.task.abort();
     }
+    result
 }
 
 fn spawn_datagram_replies(
     link: Datagrams,
     peer: SocketAddr,
     socket: Arc<tokio::net::UdpSocket>,
-    peers: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>,
+    peers: Arc<tokio::sync::Mutex<HashMap<SocketAddr, DatagramPeer>>>,
     ttl: Duration,
-) {
-    tokio::spawn(async move {
+) -> tokio::task::AbortHandle {
+    let handle = tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];
         loop {
             match timeout(ttl, socket.recv(&mut buf)).await {
@@ -1707,6 +1789,7 @@ fn spawn_datagram_replies(
         peers.lock().await.remove(&peer);
         tracing::info!("datagram peer {peer} expired");
     });
+    handle.abort_handle()
 }
 
 async fn connect_udp(args: ConnectUdpArgs) -> Result<()> {
@@ -1973,6 +2056,7 @@ dumbpipe connect-net --addr 127.0.0.1:1080 {short}"
     let idle = args.common.idle_timeout();
     let ttl = Duration::from_secs(args.peer_ttl);
     let shutdown = shutdown_token();
+    let conn_idle = args.common.conn_idle();
 
     // One accept loop: a connection may carry streams, datagrams, or both, so
     // it is served as a whole instead of racing a second accept loop for it.
@@ -1997,11 +2081,20 @@ dumbpipe connect-net --addr 127.0.0.1:1080 {short}"
             };
             let remote = connection.remote_node_id();
             tracing::info!("got connection from {remote:?}");
+            ConnectionWatchdog::spawn(connection.clone(), conn_idle);
             match Datagrams::from_connection(connection.clone()) {
                 Ok(link) => {
+                    let closed = connection.clone();
                     tokio::spawn(async move {
-                        if let Err(cause) = serve_datagram_peers(link, udp_addrs, ttl).await {
-                            tracing::warn!("error serving datagrams: {cause:#}");
+                        tokio::select! {
+                            res = serve_datagram_peers(link, udp_addrs, ttl) => {
+                                if let Err(cause) = res {
+                                    tracing::warn!("error serving datagrams: {cause:#}");
+                                }
+                            }
+                            _ = closed.closed() => {
+                                tracing::debug!("connection closed, datagram peers stopped");
+                            }
                         }
                     });
                 }
@@ -2107,7 +2200,7 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_defaults_to_three_and_zero_disables() {
+    fn keepalive_defaults_to_ten_and_zero_disables() {
         use clap::CommandFactory;
         Args::command().debug_assert();
         let secret = SecretKey::generate(rand::rngs::OsRng);
@@ -2121,12 +2214,35 @@ mod tests {
             };
             args.mux.plan().unwrap().keepalive
         };
-        assert_eq!(keepalive(&[]), Some(Duration::from_secs(3)));
+        assert_eq!(keepalive(&[]), Some(Duration::from_secs(10)));
         assert_eq!(keepalive(&["--keepalive", "0"]), None);
         assert_eq!(
             keepalive(&["--keepalive", "7"]),
             Some(Duration::from_secs(7))
         );
+    }
+
+    #[test]
+    fn conn_idle_defaults_to_thirty_and_zero_disables() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        let secret = SecretKey::generate(rand::rngs::OsRng);
+        let ticket = NodeTicket::new(NodeAddr::new(secret.public())).to_string();
+        let conn_idle = |extra: &[&str]| {
+            let mut line = vec!["dumbpipe", "listen-net", "--host", "127.0.0.1:1"];
+            line.extend_from_slice(extra);
+            let Commands::ListenNet(args) = Args::try_parse_from(line).unwrap().command else {
+                panic!("not listen-net");
+            };
+            args.common.conn_idle()
+        };
+        assert_eq!(conn_idle(&[]), Some(Duration::from_secs(30)));
+        assert_eq!(conn_idle(&["--conn-idle", "0"]), None);
+        assert_eq!(
+            conn_idle(&["--conn-idle", "5"]),
+            Some(Duration::from_secs(5))
+        );
+        let _ = ticket;
     }
 
     #[test]
@@ -2140,8 +2256,12 @@ mod tests {
             no_direct: false,
             verbose: 0,
             idle_timeout: 0,
+            conn_idle: 0,
         };
         assert_eq!(args.idle_timeout(), None);
+        assert_eq!(args.conn_idle(), None);
+        args.conn_idle = 11;
+        assert_eq!(args.conn_idle(), Some(Duration::from_secs(11)));
         args.idle_timeout = 7;
         assert_eq!(args.idle_timeout(), Some(Duration::from_secs(7)));
     }

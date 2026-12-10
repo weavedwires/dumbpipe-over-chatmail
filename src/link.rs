@@ -337,9 +337,49 @@ impl Streams {
 /// The accepting side: every stream of every incoming connection, handled the same way.
 pub struct Server;
 
+/// Closes a connection that has been silent for `idle`, so that a peer which
+/// vanished without CONNECTION_CLOSE does not keep its QUIC state on the
+/// accepting side until the transport timeout expires.
+pub struct ConnectionWatchdog;
+
+impl ConnectionWatchdog {
+    pub fn spawn(connection: QuicConnection, idle: Option<Duration>) {
+        let Some(idle) = idle else {
+            return;
+        };
+        tokio::spawn(async move {
+            let tick = (idle / 5).max(Duration::from_secs(1));
+            let mut last = connection.stats().udp_rx.datagrams;
+            let mut silent = Duration::ZERO;
+            loop {
+                tokio::time::sleep(tick).await;
+                if connection.close_reason().is_some() {
+                    return;
+                }
+                let now = connection.stats().udp_rx.datagrams;
+                if now == last {
+                    silent += tick;
+                } else {
+                    silent = Duration::ZERO;
+                    last = now;
+                }
+                if silent >= idle {
+                    tracing::info!("closing connection after {idle:?} of silence");
+                    connection.close(0u32.into(), b"idle");
+                    return;
+                }
+            }
+        });
+    }
+}
+
 impl Server {
     /// Runs until the endpoint closes, handing each virtual connection to `handle`.
-    pub async fn serve<F, Fut>(endpoint: &Endpoint, handle: F) -> Result<()>
+    pub async fn serve<F, Fut>(
+        endpoint: &Endpoint,
+        conn_idle: Option<Duration>,
+        handle: F,
+    ) -> Result<()>
     where
         F: Fn(SendStream, RecvStream) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -351,7 +391,7 @@ impl Server {
             };
             let handle = handle.clone();
             tokio::spawn(async move {
-                if let Err(cause) = Self::accept_connection(incoming, handle).await {
+                if let Err(cause) = Self::accept_connection(incoming, handle, conn_idle).await {
                     tracing::warn!("error handling connection: {cause:#}");
                 }
             });
@@ -370,7 +410,11 @@ impl Server {
         Ok(stream)
     }
 
-    async fn accept_connection<F, Fut>(accepting: Incoming, handle: Arc<F>) -> Result<()>
+    async fn accept_connection<F, Fut>(
+        accepting: Incoming,
+        handle: Arc<F>,
+        conn_idle: Option<Duration>,
+    ) -> Result<()>
     where
         F: Fn(SendStream, RecvStream) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
@@ -378,6 +422,7 @@ impl Server {
         let connection = accepting.await.context("error accepting connection")?;
         let remote = connection.remote_node_id().context("no peer certificate")?;
         tracing::info!("got connection from {remote}");
+        ConnectionWatchdog::spawn(connection.clone(), conn_idle);
         loop {
             let (send, recv) = match connection.accept_bi().await {
                 Ok(stream) => stream,
