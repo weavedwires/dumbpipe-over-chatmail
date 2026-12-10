@@ -50,6 +50,18 @@ const DEFAULT_UDP_PEER_TTL: u64 = 60;
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
+#[cfg(all(unix, not(feature = "dhat-heap")))]
+#[global_allocator]
+static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Return freed pages to the kernel at once. Default jemalloc keeps them dirty
+/// for a while, which on a 2 GiB box with thousands of short-lived connections
+/// looks exactly like a leak in RSS.
+#[cfg(all(unix, not(feature = "dhat-heap")))]
+#[allow(non_upper_case_globals)]
+#[export_name = "_rjem_malloc_conf"]
+pub static malloc_conf: &[u8] = b"dirty_decay_ms:0,muzzy_decay_ms:0\0";
+
 /// Seconds of silence after which the accepting side closes a QUIC connection.
 const DEFAULT_CONN_IDLE: u64 = 30;
 
