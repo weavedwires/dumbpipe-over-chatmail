@@ -57,10 +57,26 @@ static GLOBAL_ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// Return freed pages to the kernel at once. Default jemalloc keeps them dirty
 /// for a while, which on a 2 GiB box with thousands of short-lived connections
 /// looks exactly like a leak in RSS.
+///
+/// Note: `strip = true` in the release profile removes this symbol from the
+/// binary, so jemalloc never sees it. With a stripped build the same setting
+/// has to come from the environment: `MALLOC_CONF=dirty_decay_ms:0,muzzy_decay_ms:0`.
 #[cfg(all(unix, not(feature = "dhat-heap")))]
 #[allow(non_upper_case_globals)]
 #[export_name = "_rjem_malloc_conf"]
-pub static malloc_conf: &[u8] = b"dirty_decay_ms:0,muzzy_decay_ms:0\0";
+#[used]
+pub static malloc_conf: Option<&'static std::ffi::c_char> = {
+    union U {
+        bytes: &'static u8,
+        ptr: &'static std::ffi::c_char,
+    }
+    Some(unsafe {
+        U {
+            bytes: &b"dirty_decay_ms:0,muzzy_decay_ms:0\0"[0],
+        }
+        .ptr
+    })
+};
 
 /// Seconds of silence after which the accepting side closes a QUIC connection.
 const DEFAULT_CONN_IDLE: u64 = 30;
