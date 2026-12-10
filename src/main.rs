@@ -15,7 +15,7 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use dumbpipe::{
-    link::{Datagrams, Lease, Plan, Server, Streams},
+    link::{ConnectionWatchdog, Datagrams, Lease, Plan, Server, Streams},
     NodeTicket,
 };
 use iroh::{
@@ -36,15 +36,18 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const COPY_BUF_SIZE: usize = 16 * 1024;
 const STOPPED_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_IDLE_TIMEOUT: u64 = 120;
+const DEFAULT_IDLE_TIMEOUT: u64 = 30;
 const DEFAULT_MUX_CONNECTIONS: usize = 4;
 const DEFAULT_MUX_STREAMS: usize = 50;
-const DEFAULT_KEEPALIVE: u64 = 3;
+const DEFAULT_KEEPALIVE: u64 = 10;
 const DEFAULT_BULK_THRESHOLD: u64 = 4 * 1024 * 1024;
 const DEFAULT_FAST_BYTES: u64 = 64 * 1024;
 const DEFAULT_FAST_MS: u64 = 1_000;
 const DEFAULT_FAST_MARK: usize = 8;
 const DEFAULT_UDP_PEER_TTL: u64 = 60;
+
+/// Seconds of silence after which the accepting side closes a QUIC connection.
+const DEFAULT_CONN_IDLE: u64 = 30;
 
 /// Name of the file, in the directory where the program is run, used to
 /// persist the secret key for reuse across invocations.
@@ -283,6 +286,12 @@ pub struct CommonArgs {
 
     #[clap(long, default_value_t = DEFAULT_IDLE_TIMEOUT, value_name = "SECS")]
     pub idle_timeout: u64,
+
+    /// Close a connection that has been silent for this many seconds. `0` keeps
+    /// the transport default, which lets a dead peer hold its state until the
+    /// QUIC idle timeout expires.
+    #[clap(long, default_value_t = DEFAULT_CONN_IDLE, value_name = "SECS")]
+    pub conn_idle: u64,
 }
 
 impl CommonArgs {
@@ -299,6 +308,10 @@ impl CommonArgs {
 
     fn idle_timeout(&self) -> Option<Duration> {
         (self.idle_timeout > 0).then(|| Duration::from_secs(self.idle_timeout))
+    }
+
+    fn conn_idle(&self) -> Option<Duration> {
+        (self.conn_idle > 0).then(|| Duration::from_secs(self.conn_idle))
     }
 }
 
@@ -1270,8 +1283,9 @@ dumbpipe connect-tcp {short}"
 
     let handshake = !args.common.is_custom_alpn();
     let idle = args.common.idle_timeout();
+    let conn_idle = args.common.conn_idle();
     let shutdown = shutdown_token();
-    let serving = Server::serve(&endpoint, move |s, r| {
+    let serving = Server::serve(&endpoint, conn_idle, move |s, r| {
         let addrs = addrs.clone();
         async move {
             if let Err(cause) = forward_endpoint_stream(s, r, addrs, handshake, idle).await {
@@ -1367,8 +1381,9 @@ async fn listen_unix(args: ListenUnixArgs) -> Result<()> {
 
     let handshake = !args.common.is_custom_alpn();
     let idle = args.common.idle_timeout();
+    let conn_idle = args.common.conn_idle();
     let shutdown = shutdown_token();
-    let serving = Server::serve(&endpoint, move |s, r| {
+    let serving = Server::serve(&endpoint, conn_idle, move |s, r| {
         let socket_path = socket_path.clone();
         async move {
             if let Err(cause) = forward_unix_stream(s, r, socket_path, handshake, idle).await {
@@ -1973,6 +1988,7 @@ dumbpipe connect-net --addr 127.0.0.1:1080 {short}"
     let idle = args.common.idle_timeout();
     let ttl = Duration::from_secs(args.peer_ttl);
     let shutdown = shutdown_token();
+    let conn_idle = args.common.conn_idle();
 
     // One accept loop: a connection may carry streams, datagrams, or both, so
     // it is served as a whole instead of racing a second accept loop for it.
@@ -1997,6 +2013,7 @@ dumbpipe connect-net --addr 127.0.0.1:1080 {short}"
             };
             let remote = connection.remote_node_id();
             tracing::info!("got connection from {remote:?}");
+            ConnectionWatchdog::spawn(connection.clone(), conn_idle);
             match Datagrams::from_connection(connection.clone()) {
                 Ok(link) => {
                     tokio::spawn(async move {
@@ -2107,7 +2124,7 @@ mod tests {
     }
 
     #[test]
-    fn keepalive_defaults_to_three_and_zero_disables() {
+    fn keepalive_defaults_to_ten_and_zero_disables() {
         use clap::CommandFactory;
         Args::command().debug_assert();
         let secret = SecretKey::generate(rand::rngs::OsRng);
@@ -2121,12 +2138,35 @@ mod tests {
             };
             args.mux.plan().unwrap().keepalive
         };
-        assert_eq!(keepalive(&[]), Some(Duration::from_secs(3)));
+        assert_eq!(keepalive(&[]), Some(Duration::from_secs(10)));
         assert_eq!(keepalive(&["--keepalive", "0"]), None);
         assert_eq!(
             keepalive(&["--keepalive", "7"]),
             Some(Duration::from_secs(7))
         );
+    }
+
+    #[test]
+    fn conn_idle_defaults_to_thirty_and_zero_disables() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        let secret = SecretKey::generate(rand::rngs::OsRng);
+        let ticket = NodeTicket::new(NodeAddr::new(secret.public())).to_string();
+        let conn_idle = |extra: &[&str]| {
+            let mut line = vec!["dumbpipe", "listen-net", "--host", "127.0.0.1:1"];
+            line.extend_from_slice(extra);
+            let Commands::ListenNet(args) = Args::try_parse_from(line).unwrap().command else {
+                panic!("not listen-net");
+            };
+            args.common.conn_idle()
+        };
+        assert_eq!(conn_idle(&[]), Some(Duration::from_secs(30)));
+        assert_eq!(conn_idle(&["--conn-idle", "0"]), None);
+        assert_eq!(
+            conn_idle(&["--conn-idle", "5"]),
+            Some(Duration::from_secs(5))
+        );
+        let _ = ticket;
     }
 
     #[test]
@@ -2140,8 +2180,12 @@ mod tests {
             no_direct: false,
             verbose: 0,
             idle_timeout: 0,
+            conn_idle: 0,
         };
         assert_eq!(args.idle_timeout(), None);
+        assert_eq!(args.conn_idle(), None);
+        args.conn_idle = 11;
+        assert_eq!(args.conn_idle(), Some(Duration::from_secs(11)));
         args.idle_timeout = 7;
         assert_eq!(args.idle_timeout(), Some(Duration::from_secs(7)));
     }
