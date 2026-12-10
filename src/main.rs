@@ -46,6 +46,10 @@ const DEFAULT_FAST_MS: u64 = 1_000;
 const DEFAULT_FAST_MARK: usize = 8;
 const DEFAULT_UDP_PEER_TTL: u64 = 60;
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
 /// Seconds of silence after which the accepting side closes a QUIC connection.
 const DEFAULT_CONN_IDLE: u64 = 30;
 
@@ -1568,6 +1572,19 @@ async fn save_ticket() -> Result<()> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(feature = "dhat-heap")]
+    let _profiler = dhat::Profiler::builder()
+        .file_name("/tmp/dpt/dhat-dumbpipe.json")
+        .trim_backtraces(None)
+        .build();
+    #[cfg(feature = "dhat-heap")]
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let s = dhat::HeapStats::get();
+            println!("HEAP total_bytes={} curr_bytes={} curr_blocks={}", s.total_bytes, s.curr_bytes, s.curr_blocks);
+        }
+    });
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
@@ -1644,18 +1661,27 @@ dumbpipe connect-udp --addr 0.0.0.0:0 {short}"
 /// One local UDP socket per client peer, because replies from the backend can
 /// only be told apart by the port they arrive on. The socket is thin state: no
 /// stream, no connection, and it is reaped after `ttl` of silence.
+/// A client peer's local UDP socket and the task draining replies from it.
+struct DatagramPeer {
+    socket: Arc<tokio::net::UdpSocket>,
+    task: tokio::task::AbortHandle,
+}
+
 async fn serve_datagram_peers(
     link: Datagrams,
     backend: Vec<SocketAddr>,
     ttl: Duration,
 ) -> Result<()> {
-    type Peers = Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>;
+    type Peers = Arc<tokio::sync::Mutex<HashMap<SocketAddr, DatagramPeer>>>;
     let peers: Peers = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-    loop {
-        let frame = link.recv().await?;
+    let result = loop {
+        let frame = match link.recv().await {
+            Ok(frame) => frame,
+            Err(cause) => break Err(cause),
+        };
         let existing = {
             let peers = peers.lock().await;
-            peers.get(&frame.peer).cloned()
+            peers.get(&frame.peer).map(|peer| peer.socket.clone())
         };
         let socket = match existing {
             Some(socket) => socket,
@@ -1674,13 +1700,19 @@ async fn serve_datagram_peers(
                     frame.peer,
                     socket.local_addr()
                 );
-                peers.lock().await.insert(frame.peer, socket.clone());
-                spawn_datagram_replies(
+                let task = spawn_datagram_replies(
                     link.clone(),
                     frame.peer,
                     socket.clone(),
                     peers.clone(),
                     ttl,
+                );
+                peers.lock().await.insert(
+                    frame.peer,
+                    DatagramPeer {
+                        socket: socket.clone(),
+                        task,
+                    },
                 );
                 socket
             }
@@ -1694,17 +1726,24 @@ async fn serve_datagram_peers(
                 frame.peer
             );
         }
+    };
+    // Nothing may outlive the connection: abort every reply task instead of
+    // letting them hold their sockets and buffers until the peer TTL expires.
+    let drained: Vec<DatagramPeer> = peers.lock().await.drain().map(|(_, peer)| peer).collect();
+    for peer in drained {
+        peer.task.abort();
     }
+    result
 }
 
 fn spawn_datagram_replies(
     link: Datagrams,
     peer: SocketAddr,
     socket: Arc<tokio::net::UdpSocket>,
-    peers: Arc<tokio::sync::Mutex<HashMap<SocketAddr, Arc<tokio::net::UdpSocket>>>>,
+    peers: Arc<tokio::sync::Mutex<HashMap<SocketAddr, DatagramPeer>>>,
     ttl: Duration,
-) {
-    tokio::spawn(async move {
+) -> tokio::task::AbortHandle {
+    let handle = tokio::spawn(async move {
         let mut buf = vec![0u8; 65536];
         loop {
             match timeout(ttl, socket.recv(&mut buf)).await {
@@ -1722,6 +1761,7 @@ fn spawn_datagram_replies(
         peers.lock().await.remove(&peer);
         tracing::info!("datagram peer {peer} expired");
     });
+    handle.abort_handle()
 }
 
 async fn connect_udp(args: ConnectUdpArgs) -> Result<()> {
@@ -2016,9 +2056,17 @@ dumbpipe connect-net --addr 127.0.0.1:1080 {short}"
             ConnectionWatchdog::spawn(connection.clone(), conn_idle);
             match Datagrams::from_connection(connection.clone()) {
                 Ok(link) => {
+                    let closed = connection.clone();
                     tokio::spawn(async move {
-                        if let Err(cause) = serve_datagram_peers(link, udp_addrs, ttl).await {
-                            tracing::warn!("error serving datagrams: {cause:#}");
+                        tokio::select! {
+                            res = serve_datagram_peers(link, udp_addrs, ttl) => {
+                                if let Err(cause) = res {
+                                    tracing::warn!("error serving datagrams: {cause:#}");
+                                }
+                            }
+                            _ = closed.closed() => {
+                                tracing::debug!("connection closed, datagram peers stopped");
+                            }
                         }
                     });
                 }
