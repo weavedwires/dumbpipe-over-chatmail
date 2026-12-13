@@ -20,7 +20,7 @@ use dumbpipe::{
 };
 use iroh::{
     dns::DnsResolver,
-    endpoint::{RecvStream, SendStream},
+    endpoint::{Connection as QuicConnection, RecvStream, SendStream},
     Endpoint, NodeAddr, RelayMap, RelayMode, RelayUrl, SecretKey,
 };
 #[cfg(unix)]
@@ -903,6 +903,7 @@ struct Connection<LR, LW> {
     endpoint_send: SendStream,
     idle: Option<Duration>,
     lease: Option<Lease>,
+    owned: Option<QuicConnection>,
     token: CancellationToken,
     watch: Option<Arc<IdleWatch>>,
 }
@@ -919,6 +920,7 @@ where
         endpoint_send: SendStream,
         idle: Option<Duration>,
         lease: Option<Lease>,
+        owned: Option<QuicConnection>,
     ) -> Self {
         Self {
             local_read,
@@ -927,6 +929,7 @@ where
             endpoint_send,
             idle,
             lease,
+            owned,
             token: CancellationToken::new(),
             watch: idle.map(|_| Arc::new(IdleWatch::new())),
         }
@@ -940,6 +943,7 @@ where
             endpoint_send,
             idle,
             lease,
+            owned,
             token,
             watch,
         } = self;
@@ -1024,6 +1028,11 @@ where
         if let Some(lease) = lease.as_ref() {
             lease.finish_stream(streamed.load(Ordering::Relaxed), started.elapsed());
         }
+        if result.is_err() {
+            if let Some(quic) = owned {
+                quic.close(0u32.into(), b"forward failed");
+            }
+        }
         result
     }
 }
@@ -1085,12 +1094,12 @@ dumbpipe connect {short}"
     }
     if args.recv_only {
         tracing::info!("forwarding stdout to the peer (ignoring stdin)");
-        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle, None)
+        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle, None, None)
             .forward()
             .await?;
     } else {
         tracing::info!("forwarding stdin/stdout to the peer");
-        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle, None)
+        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle, None, None)
             .forward()
             .await?;
     }
@@ -1130,12 +1139,12 @@ async fn connect_stdio(args: ConnectArgs) -> Result<()> {
             "forwarding stdout to {} (ignoring stdin)",
             remote_endpoint_id
         );
-        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle, None)
+        Connection::new(tokio::io::empty(), tokio::io::stdout(), r, s, idle, None, None)
             .forward()
             .await?;
     } else {
         tracing::info!("forwarding stdin/stdout to {}", remote_endpoint_id);
-        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle, None)
+        Connection::new(tokio::io::stdin(), tokio::io::stdout(), r, s, idle, None, None)
             .forward()
             .await?;
     }
@@ -1228,6 +1237,7 @@ async fn connect_tcp(args: ConnectTcpArgs) -> Result<()> {
             endpoint_send,
             idle,
             lease,
+            None,
         )
         .forward()
         .await?;
@@ -1351,7 +1361,7 @@ async fn forward_endpoint_stream(
         .await
         .with_context(|| format!("error connecting to {addrs:?}"))?;
     let (read, write) = connection.into_split();
-    Connection::new(read, write, r, s, idle, None)
+    Connection::new(read, write, r, s, idle, None, None)
         .forward()
         .await?;
     Ok(())
@@ -1450,7 +1460,7 @@ async fn forward_unix_stream(
         .await
         .with_context(|| format!("error connecting to {socket_path:?}"))?;
     let (read, write) = connection.into_split();
-    Connection::new(read, write, r, s, idle, None)
+    Connection::new(read, write, r, s, idle, None, None)
         .forward()
         .await?;
     Ok(())
@@ -1543,6 +1553,7 @@ async fn connect_unix(args: ConnectUnixArgs) -> Result<()> {
             endpoint_send,
             idle,
             Some(lease),
+            None,
         )
         .forward()
         .await?;
@@ -1954,13 +1965,13 @@ async fn open_tcp_channel(
     let (tcp_recv, tcp_send) = tcp_stream.into_split();
     tracing::info!("got tcp connection from {}", tcp_addr);
     let remote_endpoint_id = addr.node_id;
-    let (mut endpoint_send, endpoint_recv, lease) = match &streams {
+    let (mut endpoint_send, endpoint_recv, lease, owned) = match &streams {
         Some(streams) => {
             let (send, recv, lease) = streams
                 .open()
                 .await
                 .with_context(|| format!("error opening a stream to {remote_endpoint_id}"))?;
-            (send, recv, Some(lease))
+            (send, recv, Some(lease), None)
         }
         None => {
             let connection = endpoint
@@ -1971,7 +1982,7 @@ async fn open_tcp_channel(
                 .open_bi()
                 .await
                 .with_context(|| format!("error opening bidi stream to {remote_endpoint_id}"))?;
-            (send, recv, None)
+            (send, recv, None, Some(connection))
         }
     };
     if handshake {
@@ -1987,6 +1998,7 @@ async fn open_tcp_channel(
         endpoint_send,
         idle,
         lease,
+        owned,
     )
     .forward()
     .await?;
