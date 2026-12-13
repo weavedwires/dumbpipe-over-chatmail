@@ -342,6 +342,20 @@ pub struct Server;
 /// accepting side until the transport timeout expires.
 pub struct ConnectionWatchdog;
 
+/// Frames the peer actually sent us.
+///
+/// Our own keepalive pings land in `udp_tx`, and `udp_rx` counts every packet
+/// that arrives, so neither can tell a live peer from a dead one. These
+/// counters move only when the peer itself answers.
+fn peer_frames(connection: &QuicConnection) -> u64 {
+    let stats = connection.stats();
+    stats.frame_rx.ping
+        + stats.frame_rx.datagram
+        + stats.frame_rx.reset_stream
+        + stats.frame_rx.connection_close
+        + stats.frame_rx.stream_data_blocked
+}
+
 impl ConnectionWatchdog {
     pub fn spawn(connection: QuicConnection, idle: Option<Duration>) {
         let Some(idle) = idle else {
@@ -349,14 +363,14 @@ impl ConnectionWatchdog {
         };
         tokio::spawn(async move {
             let tick = (idle / 5).max(Duration::from_secs(1));
-            let mut last = connection.stats().udp_rx.datagrams;
+            let mut last = peer_frames(&connection);
             let mut silent = Duration::ZERO;
             loop {
                 tokio::time::sleep(tick).await;
                 if connection.close_reason().is_some() {
                     return;
                 }
-                let now = connection.stats().udp_rx.datagrams;
+                let now = peer_frames(&connection);
                 if now == last {
                     silent += tick;
                 } else {
